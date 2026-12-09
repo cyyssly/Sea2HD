@@ -166,6 +166,37 @@ void MOUSEDOS_AfterNewVideoMode(const bool is_mode_changing);
 // Position of the pointer in guest screen pixels; false if no driver is running
 bool MOUSEDOS_GetCursorPosition(uint16_t& x, uint16_t& y);
 
+// Geometry of the pointer the DOS driver has drawn into the guest framebuffer.
+// All of it is state the driver already knows, so no pixel inspection is needed.
+// Only bits set in 'cursor_mask' actually changed the screen; bits in
+// 'screen_mask' keep the background and must not be treated as pointer pixels.
+constexpr int MouseCursorSpriteSize = 16;
+
+struct MouseCursorSprite {
+	int16_t x = 0; // top-left corner, guest screen pixels
+	int16_t y = 0;
+	std::array<uint16_t, MouseCursorSpriteSize> screen_mask = {};
+	std::array<uint16_t, MouseCursorSpriteSize> cursor_mask = {};
+
+	// Driver state snapshot, filled even when the pointer is not visible, so a
+	// caller can report why the cursor was skipped.
+	bool driver_present = false;
+	bool hidden = false;
+	bool inhibit = false;
+	bool win386 = false;
+	bool suppressed = false;
+	bool text_mode = false;
+	bool visible = false;
+	uint16_t pos_x = 0;
+	uint16_t pos_y = 0;
+	int16_t hot_x = 0;
+	int16_t hot_y = 0;
+	int16_t xratio = 1;
+};
+
+// true = a graphic-mode pointer is currently visible; 'sprite' is filled in
+bool MOUSEDOS_GetCursorSprite(MouseCursorSprite& sprite);
+
 // Keep the pointer out of the game's own framebuffer, and erase it if it is
 // already drawn, until the host mouse is really moved again. The driver's own
 // show/hide counter is left untouched, so the game's balance stays intact.

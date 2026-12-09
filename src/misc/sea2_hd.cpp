@@ -37,6 +37,19 @@
 // 文件后半段，这里先给出声明，供前半段的数字识别使用。
 bool sea2_hd_window_covers(int x, int y, uint32_t order);
 
+// 追踪转储（sea2_*.txt）统一写到 tools/traces/，避免散落在运行目录（项目根）下。
+std::FILE* sea2_trace_fopen(const char* name, const char* mode)
+{
+	static bool dir_ready = false;
+	if (!dir_ready) {
+		std::error_code ec;
+		std::filesystem::create_directories("tools/traces", ec);
+		dir_ready = true;
+	}
+	const auto path = std::filesystem::path("tools/traces") / name;
+	return std::fopen(path.string().c_str(), mode);
+}
+
 namespace {
 
 constexpr uint16_t Kao64Entry = 0x7cdd;
@@ -5226,7 +5239,9 @@ constexpr int WindowWriteBytes   = WindowWriteColumns * WindowWriteRows;
 
 constexpr int WindowMinWidthPx   = 64;
 constexpr int WindowMinHeightPx  = 48;
-constexpr int WindowMinAreaPx    = WindowMinWidthPx * WindowMinHeightPx;
+// 够大的才算窗口。头像框、标签、局部重绘这类小块一旦登记就会 mask 住一片
+// 底图，面板关闭后要好几百毫秒才撤销，看起来就是残留了一块低清。
+constexpr int WindowMinAreaPx    = 160 * 80;
 constexpr int WindowFillRunBytes = 6;    // 一行至少 48 像素才算填充行
 // 边框行（圆角、内嵌双线、投影）的填充宽度往往比中间的纯填充行窄或宽几个
 // 像素。若要求每行字节范围完全相同，这些行会被丢掉，窗口就缺一条上边或
@@ -5254,10 +5269,20 @@ constexpr int WindowRingStrongPercent     = 50;
 // 面板高清就一直透进菜单）。真正的消失（菜单关闭、面板露出来）会让边框
 // 颜色整体改变，不一致接近 100%。因此门槛取 65%，重叠的误判由每帧的
 // rect_is_overlay 撤回。
-constexpr int WindowBorderMismatchPercent = 65;
+constexpr int WindowBorderMismatchPercent = 75;
 constexpr int WindowMinExposedSamples     = 8;
-constexpr int WindowLostFrames            = 2;
+// 展开 / 收起动画、面板重绘的中间帧会让边框采样点短暂对不上（实测刚过 65%），
+// 一帧失配就删窗口会让面板在动画中反复丢失、高清底图透进来。容忍连续几帧
+// 失配；真正关闭时边框颜色整体改变，连续多帧都会失配，仍然会被丢弃。
+constexpr int WindowLostFrames            = 3;
 constexpr int WindowCandidateAge          = 4;
+// 候选矩形要连续这么多帧不再扩大，才算界面真的画完了。展开 / 收起的动画
+// 每帧都在长大，这时登记会把中间态当窗口，底图跟着整块掉回 4 倍原始像素。
+constexpr uint32_t WindowCandidateStableFrames = 2;
+// 一直在变（动画）的候选超过这个年龄就丢掉，不登记，免得占着候选表。
+constexpr int WindowCandidateMaxAge       = 16;
+// 遮挡判定按这么高的行带做：面板展开 / 收起时只停真正被盖住的那几带。
+constexpr int WindowBandHeight            = 16;
 constexpr int WindowMaxScreenPercent      = 60;
 // 判定"被窗口盖住"时向外放宽几像素，把窗口自己那一圈边框也算进去。
 constexpr int WindowOcclusionMargin       = 3;
@@ -5273,6 +5298,15 @@ bool sea2_hd_vga_write_trace = false;
 
 std::array<uint8_t, WindowWriteBytes> vga_write_planes = {};
 bool vga_write_dirty = false;
+// 一扇窗口常常分很多批画完：人物属性面板一次只刷 8 行高的横带，单批永远
+// 凑不出窗口要求的 48 行，于是整块界面从来没被登记过。这里把最近几批写入
+// 叠在同一张图上，整块界面就能一次成形。连续若干批没有新字节、或累积到上限
+// 时才切矩形并清空，避免把先后两个界面的写入粘成一块。
+std::array<uint8_t, WindowWriteBytes> vga_write_accum = {};
+uint32_t vga_write_accum_batches = 0;
+uint32_t vga_write_accum_still   = 0;
+constexpr uint32_t WindowAccumStillBatches = 4;
+constexpr uint32_t WindowAccumMaxBatches   = 64;
 // 这一批写入发生时的 blit_order。窗口登记时用它当 order，才能和数字格自己
 // 记录的 order 比较先后：窗口 order 更大 = 窗口画在数字之上。
 uint32_t vga_write_order = 0;
@@ -5302,6 +5336,9 @@ struct WindowRect {
 	std::array<uint8_t, WindowBorderSamples> signature_known = {};
 	uint8_t lost_frames   = 0;
 	uint16_t hidden_frames = 0;
+	// 上一帧"这块写入到底是不是压在框体上的窗口"的判定结果（1=遮挡）。
+	// 只在源帧与窗口集合都没变时复用，省掉下一帧重新逐点扫描整块矩形。
+	uint8_t occlude_last = 0;
 };
 
 std::array<WindowRect, MaxWindows> window_rects = {};
@@ -5329,7 +5366,14 @@ struct WindowCandidate {
 	uint32_t order = 0;
 	uint32_t batch = 0;
 	int age = 0;
+	// 候选尺寸已经多少帧没有扩大。对话框展开 / 收起时矩形每帧都在变，这时
+	// 登记会把动画的中间态当成窗口，底图跟着整块掉回低清。
+	uint32_t stable_frames = 0;
+	// 本帧合并时矩形变大过：本帧的稳定计数要归零。
+	uint8_t resized = 0;
 	bool used = false;
+	// 同 WindowRect::occlude_last：上一帧的遮挡判定缓存。
+	uint8_t occlude_last = 0;
 };
 
 std::array<WindowCandidate, MaxWindowCandidates> window_candidates = {};
@@ -5353,7 +5397,7 @@ uint32_t scene_vga_flush_at = 2048;
 // 按写入点 (cs:ip) 聚合后整体重写，避免每字节一行日志。
 void dump_scene_vga_sites()
 {
-	std::FILE* file = std::fopen("sea2_scene_vga.txt", "wt");
+	std::FILE* file = sea2_trace_fopen("sea2_scene_vga.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -5417,7 +5461,7 @@ void dump_scene_stack(const uint16_t cs, const uint16_t ip)
 	if (scene_stack_dumps >= 200) {
 		return;
 	}
-	std::FILE* file = std::fopen("sea2_scene_stack.txt",
+	std::FILE* file = sea2_trace_fopen("sea2_scene_stack.txt",
 	                             scene_stack_dumps == 0 ? "wt" : "at");
 	if (!file) {
 		return;
@@ -5479,7 +5523,7 @@ void scene_frame_flush(const uint32_t frame)
 		return;
 	}
 	if (!scene_frame_file) {
-		scene_frame_file = std::fopen("sea2_scene_frame.txt", "w");
+		scene_frame_file = sea2_trace_fopen("sea2_scene_frame.txt", "w");
 		if (!scene_frame_file) {
 			return;
 		}
@@ -5601,7 +5645,7 @@ void blit_seq(const char* format, ...)
 		return;
 	}
 	if (!blit_seq_file) {
-		blit_seq_file = std::fopen("sea2_blit_seq.txt", "w");
+		blit_seq_file = sea2_trace_fopen("sea2_blit_seq.txt", "w");
 		if (!blit_seq_file) {
 			return;
 		}
@@ -5873,7 +5917,7 @@ void SEA2_HD_ScanFont()
 			reported[i] = true;
 			LOG_MSG("SEA2HD: font glyph %u at phys=%05X (seg=%04X off=%04X)",
 			        font_signatures[i].glyph, phys, phys >> 4, phys & 0xf);
-			if (std::FILE* file = std::fopen("sea2_font_scan.txt", "at")) {
+			if (std::FILE* file = sea2_trace_fopen("sea2_font_scan.txt", "at")) {
 				std::fprintf(file, "glyph=%u phys=%05X seg=%04X off=%04X\n",
 				             font_signatures[i].glyph, phys, phys >> 4,
 				             phys & 0xf);
@@ -5920,7 +5964,7 @@ void SEA2_HD_TraceDosOpen(const char* name, const uint16_t handle,
 	if (!sea2_hd_string_trace) {
 		return;
 	}
-	if (std::FILE* file = std::fopen("sea2_dos_trace.txt", "at")) {
+	if (std::FILE* file = sea2_trace_fopen("sea2_dos_trace.txt", "at")) {
 		std::fprintf(file, "open handle=%04X name=%s\n", handle, name);
 		std::fclose(file);
 	}
@@ -6023,7 +6067,7 @@ void SEA2_HD_TraceDosRead(const uint16_t ds, const uint16_t dx,
 						} else {
 							seen_symbol[static_cast<uint16_t>(record)] = true;
 						}
-						if (std::FILE* file = std::fopen("sea2_glyph_reads.txt", "at")) {
+						if (std::FILE* file = sea2_trace_fopen("sea2_glyph_reads.txt", "at")) {
 							std::fprintf(file,
 							             "%s record=%u\n",
 							             is_symbol ? "SYM" : "HAN",
@@ -6092,7 +6136,7 @@ void SEA2_HD_TraceDosRead(const uint16_t ds, const uint16_t dx,
 		}
 	}
 	if (sea2_hd_string_trace) {
-		if (std::FILE* file = std::fopen("sea2_dos_trace.txt", "at")) {
+		if (std::FILE* file = sea2_trace_fopen("sea2_dos_trace.txt", "at")) {
 			std::fprintf(file, "read handle=%04X ds=%04X dx=%04X len=%u\n",
 			             handle, ds, dx, len);
 			std::fclose(file);
@@ -6160,7 +6204,7 @@ void scene_blit_log(const char* kind, const uint16_t ret_cs,
                     const uint16_t source_seg, const uint16_t source)
 {
 	if (!scene_blit_file) {
-		scene_blit_file = std::fopen("sea2_scene_blit.txt", "w");
+		scene_blit_file = sea2_trace_fopen("sea2_scene_blit.txt", "w");
 		if (!scene_blit_file) {
 			return;
 		}
@@ -6490,7 +6534,7 @@ void SEA2_HD_TraceEntry(const uint16_t cs, const uint16_t ip, const uint16_t ss,
 
 void SEA2_HD_DumpStringTrace()
 {
-	std::FILE* file = std::fopen("sea2_string_trace.txt", "wt");
+	std::FILE* file = sea2_trace_fopen("sea2_string_trace.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6508,7 +6552,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_glyph_trace.txt", "wt");
+	file = sea2_trace_fopen("sea2_glyph_trace.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6523,7 +6567,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_blit_trace.txt", "wt");
+	file = sea2_trace_fopen("sea2_blit_trace.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6540,7 +6584,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_glyph_sites.txt", "wt");
+	file = sea2_trace_fopen("sea2_glyph_sites.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6559,7 +6603,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_glyph_callers.txt", "wt");
+	file = sea2_trace_fopen("sea2_glyph_callers.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6579,7 +6623,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_glyph_stack.txt", "wt");
+	file = sea2_trace_fopen("sea2_glyph_stack.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6598,7 +6642,7 @@ void SEA2_HD_DumpStringTrace()
 
 	// Dump the bytes that live at the reported caller address, so the mapping
 	// between the on-disk image and the runtime code can be checked directly.
-	file = std::fopen("sea2_glyph_caller_code.txt", "wt");
+	file = sea2_trace_fopen("sea2_glyph_caller_code.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6627,7 +6671,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_caller_at_read.txt", "wt");
+	file = sea2_trace_fopen("sea2_caller_at_read.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6643,7 +6687,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_int21_ring.txt", "wt");
+	file = sea2_trace_fopen("sea2_int21_ring.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6668,7 +6712,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_blitter_args.txt", "wt");
+	file = sea2_trace_fopen("sea2_blitter_args.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6693,7 +6737,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_int16_sites.txt", "wt");
+	file = sea2_trace_fopen("sea2_int16_sites.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6716,7 +6760,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_dos_calls.txt", "wt");
+	file = sea2_trace_fopen("sea2_dos_calls.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6738,7 +6782,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_hot_ip.txt", "wt");
+	file = sea2_trace_fopen("sea2_hot_ip.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6761,7 +6805,7 @@ void SEA2_HD_DumpStringTrace()
 	}
 	std::fclose(file);
 
-	file = std::fopen("sea2_entry_stack.txt", "wt");
+	file = sea2_trace_fopen("sea2_entry_stack.txt", "wt");
 	if (!file) {
 		return;
 	}
@@ -6909,6 +6953,9 @@ void SEA2_HD_SetMode(const std::string& mode, const std::string& assets_path)
 		}
 		vga_write_planes.fill(0);
 		vga_write_dirty = false;
+		vga_write_accum.fill(0);
+		vga_write_accum_batches = 0;
+		vga_write_accum_still   = 0;
 	}
 	trace_enabled = iequals(mode, "trace");
 	sea2_hd_string_trace = trace_enabled;
@@ -8776,6 +8823,15 @@ struct ScenePictureArt {
 	bool masked = false;
 	// true = 只作场景识别基准，不绘制：可以没有同名高清图。
 	bool recognize_only = false;
+	// true = 不做颜色类学习与逐格守卫：识别到场景后直接整屏贴高清底图。
+	// 用于航海界面——进入场景时整屏由游戏重画，不存在被对话框压住的情况。
+	bool direct_paste = false;
+	// 低清参考缺失时不再丢弃这张图，而是在第一次进入对应场景时从一帧干净
+	// 的游戏画面自举出参考图（颜色类、逐格 reference 全部来自实机）。
+	bool bootstrap_pending = false;
+	uint8_t bootstrap_frames    = 0;
+	uint16_t bootstrap_waited   = 0;
+	uint32_t bootstrap_checksum = 0;
 	std::vector<uint32_t> low  = {};
 	std::vector<uint32_t> high = {};
 	// masked 模式专用：每个低清格里 HD 图不透明（alpha>=50%）的像素数，
@@ -8813,6 +8869,19 @@ const ScenePictureArt* scene_picture_art = nullptr;
 // 画过高清素材的位置记在这里，恢复窗口像素时跳过。
 std::array<uint8_t, VgaWidth * VgaHeight> hd_art_mask = {};
 
+// 本帧被第1层判定为"仍是底图本身"的格子（belongs 通过）。海面波动、
+// 调色板轮转会让这些格子与自举快照不同，但它们不是窗口内容；第2层
+// window_restore_pixels() 据此保留高清，不再把底图误恢复成 4 倍原像素。
+std::array<uint8_t, VgaWidth * VgaHeight> frame_map_keep = {};
+
+// 本帧底图参考（低清）里每一格的原始像素。只有被 art.low 覆盖到的格子
+// valid=1。用它回答一个很具体的问题：这一格画面和参考底图逐像素相同吗？
+// 相同就说明游戏根本没在这格上重画任何东西，即使窗口 / 候选矩形把它标成
+// "被遮挡"，底层也照样可以换高清——残留低清的本质就是把这些没被改动的
+// 底图格当成遮挡停画了。
+std::array<uint32_t, VgaWidth * VgaHeight> frame_reference_low   = {};
+std::array<uint8_t, VgaWidth * VgaHeight> frame_reference_valid = {};
+
 void mark_hd_art(const int x, const int y, const int width, const int height)
 {
 	const int x0 = std::max(0, x);
@@ -8823,6 +8892,88 @@ void mark_hd_art(const int x, const int y, const int width, const int height)
 		auto* row = hd_art_mask.data() + static_cast<size_t>(py) * VgaWidth;
 		std::fill(row + x0, row + x1, static_cast<uint8_t>(1));
 	}
+}
+
+// 第3层（主菜单 / 计算器）与第4层（是否选择框）的占位矩形。
+//
+// 这两层一定盖在所有低层之上，所以底层在那块矩形里画什么都会被盖掉。提前
+// 登记后，第1层底图遇到占位格就不再跑颜色类投票 / belongs() / 逐格守卫，
+// 直接铺高清底图（保留上层素材透明处的底色），省掉整块区域的逐像素判定。
+// 占位只是性能提示：即便判断偏保守（多占或少占），画面结果不变。
+struct LayerClaimRect {
+	int x      = 0;
+	int y      = 0;
+	int width  = 0;
+	int height = 0;
+};
+constexpr size_t MaxLayerClaims = 8;
+std::array<LayerClaimRect, MaxLayerClaims> layer_claims = {};
+size_t layer_claim_count                             = 0;
+
+void clear_layer_claims()
+{
+	layer_claim_count = 0;
+}
+
+void add_layer_claim(const int x, const int y, const int width, const int height)
+{
+	if (layer_claim_count >= layer_claims.size() || width <= 0 || height <= 0) {
+		return;
+	}
+	layer_claims[layer_claim_count++] = LayerClaimRect{x, y, width, height};
+}
+
+// 遮挡判定的帧签名。逐窗口的"这块写入是不是真的压在框体上"判定要按每 2
+// 像素采样、并对每个采样点做同色连续长度扫描，是底图管线上最重的一块。
+// 源帧里这张底图的区域、窗口集合与指针位置都没变时，判定结果必然相同，
+// 直接复用上一帧的结论，整块扫描一次都不做。
+std::vector<uint32_t> overlay_signature_pixels;
+const uint32_t* overlay_signature_art = nullptr;
+uint64_t overlay_signature_windows    = 0;
+uint32_t overlay_signature_pointer    = 0xffffffffu;
+bool overlay_signature_valid         = false;
+
+// 窗口集合（含先后次序与候选）的哈希：任何窗口进出、位置或批次变化都要
+// 让签名失效，否则会拿旧结论去判新窗口。
+uint64_t window_set_hash()
+{
+	uint64_t hash = 1469598103934665603ull;
+	const auto mix = [&hash](const uint64_t value) {
+		hash ^= value;
+		hash *= 1099511628211ull;
+	};
+	mix(frame_base_batch);
+	mix(frame_base_known ? 1u : 0u);
+	mix(window_rect_count);
+	for (size_t i = 0; i < window_rect_count; ++i) {
+		const auto& w = window_rects[i];
+		mix(static_cast<uint64_t>(static_cast<uint32_t>(w.x)) << 40 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(w.y)) << 28 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(w.width)) << 16 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(w.height)));
+		mix(w.order);
+		mix(w.batch);
+		mix(w.lost_frames);
+	}
+	for (const auto& candidate : window_candidates) {
+		if (!candidate.used) {
+			continue;
+		}
+		mix(static_cast<uint64_t>(static_cast<uint32_t>(candidate.x0)) << 48 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(candidate.y0)) << 32 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(candidate.x1)) << 16 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(candidate.y1)));
+		mix(candidate.batch);
+	}
+	mix(layer_claim_count);
+	for (size_t i = 0; i < layer_claim_count; ++i) {
+		const auto& c = layer_claims[i];
+		mix(static_cast<uint64_t>(static_cast<uint32_t>(c.x)) << 40 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(c.y)) << 28 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(c.width)) << 16 |
+		    static_cast<uint64_t>(static_cast<uint32_t>(c.height)));
+	}
+	return hash;
 }
 
 // 读成合成用的 BGRX 布局（r<<16 | g<<8 | b）。
@@ -8943,18 +9094,20 @@ struct SceneFolderSpec {
 	bool masked;
 	// true = 只作场景识别基准，不绘制（允许没有同名高清图）。
 	bool recognize_only;
+	// true = 低清参考可以缺失；缺失时以高清图为准建条目，进场景后自举参考。
+	bool low_optional;
 };
 
 constexpr SceneFolderSpec SceneFolders[] = {
         {"SCENES", ShopPictureX, ShopPictureY,
-         ShopPictureWidth, ShopPictureHeight, false, false},
+         ShopPictureWidth, ShopPictureHeight, false, false, false},
         {"FRAMES", FramePictureX, FramePictureY,
-         FramePictureWidth, FramePictureHeight, true, false},
+         FramePictureWidth, FramePictureHeight, true, false, true},
         // 新游戏选人界面底图（GRAPH2 记录 1）：整屏 640x400，落在 (0,40)。
         // 6 个头像框由游戏在底图之后画，高清图里对应的黑框会被逐格比对
         // 自动跳过。
         {"NEWGAME", FramePictureX, FramePictureY,
-         FramePictureWidth, FramePictureHeight, true, false},
+         FramePictureWidth, FramePictureHeight, true, false, false},
 };
 
 void preload_scene_pictures()
@@ -8966,16 +9119,39 @@ void preload_scene_pictures()
 
 	std::vector<std::string> seen = {};
 	for (const auto& folder : SceneFolders) {
-		const auto dir = assets_original_root / folder.name;
-		std::error_code error;
-		if (!std::filesystem::is_directory(dir, error)) {
+		const auto dir    = assets_original_root / folder.name;
+		const auto hd_dir = assets_root / folder.name;
+		std::error_code dir_error;
+		std::vector<std::string> names = {};
+		if (std::filesystem::is_directory(dir, dir_error)) {
+			std::error_code list_error;
+			for (const auto& file :
+			     std::filesystem::directory_iterator(dir, list_error)) {
+				names.push_back(file.path().filename().string());
+			}
+			if (list_error) {
+				continue;
+			}
+		} else if (!folder.low_optional) {
 			continue;
 		}
-		std::vector<std::string> names = {};
-		for (const auto& file : std::filesystem::directory_iterator(dir, error)) {
-			names.push_back(file.path().filename().string());
+		// 低清参考可选的目录（FRAMES）以高清图为准：高清图在、低清图不在时
+		// 仍然建条目，等进场景后从屏幕自举参考图。
+		if (folder.low_optional) {
+			std::error_code hd_error;
+			if (std::filesystem::is_directory(hd_dir, hd_error)) {
+				std::error_code list_error;
+				for (const auto& file :
+				     std::filesystem::directory_iterator(hd_dir, list_error)) {
+					const auto name = file.path().filename().string();
+					if (std::find(names.begin(), names.end(), name) ==
+					    names.end()) {
+						names.push_back(name);
+					}
+				}
+			}
 		}
-		if (error) {
+		if (names.empty()) {
 			continue;
 		}
 		std::sort(names.begin(), names.end());
@@ -9013,9 +9189,11 @@ void preload_scene_pictures()
 			art.height     = folder.height;
 			art.masked     = folder.masked;
 			art.recognize_only = folder.recognize_only;
+			// 航海整屏底图直接贴：不依赖低清参考，也不做颜色类匹配。
+			art.direct_paste = art.masked && art.folder == "FRAMES" &&
+			                   art.name == "sea";
 			const auto low_path  = (dir / name).string();
-			const auto high_path =
-			        (assets_root / folder.name / name).string();
+			const auto high_path = (hd_dir / name).string();
 			// 只识别不绘制的参考图没有同名高清图也能加载。
 			bool high_ok = true;
 			if (!art.recognize_only) {
@@ -9033,19 +9211,38 @@ void preload_scene_pictures()
 				                                  art.height * HdScale,
 				                                  art.high);
 			}
-			if (!load_shop_png(low_path, art.width, art.height, art.low) ||
-			    !high_ok) {
-				LOG_WARNING("SEA2HD: Scene picture %s is missing or unusable",
+			if (!high_ok) {
+				LOG_WARNING("SEA2HD: Scene picture %s has no usable HD art",
 				            art.name.c_str());
 				continue;
 			}
+			std::error_code low_error;
+			const bool low_ok =
+			        std::filesystem::is_regular_file(low_path, low_error) &&
+			        load_shop_png(low_path, art.width, art.height, art.low);
+			if (!low_ok && !art.direct_paste) {
+				if (!folder.low_optional || art.recognize_only) {
+					LOG_WARNING(
+					        "SEA2HD: Scene picture %s is missing or unusable",
+					        art.name.c_str());
+					continue;
+				}
+				// 低清参考缺失：进场景后从一帧干净画面自举参考图。
+				art.bootstrap_pending = true;
+				LOG_MSG("SEA2HD: Scene picture %s has no low-res reference; "
+				        "will bootstrap from the screen",
+				        art.name.c_str());
+			}
 			// 整屏底图与内景一样按"参考调色板颜色类"匹配：换调色板时只是每个
 			// 类换一种颜色，结构不变，识别与绘制都不该依赖具体色调。
-			build_scene_palette(art);
-			if (art.palette.size() < ShopPictureMinDistinctColors) {
-				LOG_WARNING("SEA2HD: Scene picture %s has no usable palette",
-				            art.name.c_str());
-				continue;
+			if (!art.bootstrap_pending && !art.direct_paste) {
+				build_scene_palette(art);
+				if (art.palette.size() < ShopPictureMinDistinctColors) {
+					LOG_WARNING(
+					        "SEA2HD: Scene picture %s has no usable palette",
+					        art.name.c_str());
+					continue;
+				}
 			}
 			if (art.masked) {
 				// 统计每个低清格的不透明像素数（识别与绘制共用），并要求
@@ -9413,10 +9610,18 @@ int reference_distance(const uint32_t a, const uint32_t b)
 std::array<uint8_t, static_cast<size_t>(VgaWidth) * VgaHeight>
         pointer_overlay_mask = {};
 
+// 本帧登记过的指针像素下标。掩码仍保留（clear_pointer_notes 按矩形清），
+// 但绘制与逐帧清零都只遍历这份列表，不再全屏扫描 640x400。
+std::vector<uint32_t> pointer_notes;
+
 void note_pointer_pixel(const int x, const int y)
 {
 	if (x >= 0 && x < VgaWidth && y >= 0 && y < VgaHeight) {
-		pointer_overlay_mask[static_cast<size_t>(y) * VgaWidth + x] = 1;
+		const auto index = static_cast<size_t>(y) * VgaWidth + x;
+		if (pointer_overlay_mask[index] == 0) {
+			pointer_overlay_mask[index] = 1;
+			pointer_notes.push_back(static_cast<uint32_t>(index));
+		}
 	}
 }
 
@@ -9446,25 +9651,135 @@ void draw_pointer_overlay(const uint32_t* source, const int source_width,
 	if (source_width != VgaWidth) {
 		return;
 	}
-	for (int y = 0; y < VgaHeight; ++y) {
-		const auto* src_row =
-		        source + static_cast<size_t>(y) * source_width;
-		for (int x = 0; x < VgaWidth; ++x) {
-			if (pointer_overlay_mask[static_cast<size_t>(y) * VgaWidth + x] ==
-			    0) {
-				continue;
+	for (const auto index : pointer_notes) {
+		// clear_pointer_notes() 在帧内会按矩形清掩码，列表里的旧条目跳过。
+		if (pointer_overlay_mask[index] == 0) {
+			continue;
+		}
+		const int x = static_cast<int>(index % VgaWidth);
+		const int y = static_cast<int>(index / VgaWidth);
+		const auto color =
+		        source[static_cast<size_t>(y) * source_width + x] & 0x00ffffffu;
+		auto* out = destination +
+		            static_cast<size_t>(y * HdScale) * destination_stride +
+		            x * HdScale;
+		for (int dy = 0; dy < HdScale; ++dy) {
+			auto* row = out + static_cast<size_t>(dy) * destination_stride;
+			for (int dx = 0; dx < HdScale; ++dx) {
+				row[dx] = color;
 			}
-			const auto color = src_row[x] & 0x00ffffffu;
-			auto* out = destination +
-			            static_cast<size_t>(y * HdScale) * destination_stride +
-			            x * HdScale;
-			for (int dy = 0; dy < HdScale; ++dy) {
-				auto* row =
-				        out + static_cast<size_t>(dy) * destination_stride;
-				for (int dx = 0; dx < HdScale; ++dx) {
-					row[dx] = color;
+		}
+	}
+}
+
+// ---------------------------------------------------------------
+// 游戏自带指针的还原（航海等"直贴"场景）
+//
+// 这些场景里游戏隐藏了 DOS 光标、箭头是游戏自己画进帧缓冲的，所以拿不到
+// 驱动掩码。但指针位置仍然可靠（INT 33h 驱动状态）。做法是：指针明显移动
+// 后，对比"上一帧旧箭头位置"和"当前帧同一位置"的低清像素——箭头移走、该处
+// 恢复成背景，发生变化的那些像素就是箭头轮廓。只学一次，之后每帧按驱动
+// 位置把这份轮廓贴合到高清最上层，不做逐帧图像识别。
+// ---------------------------------------------------------------
+bool frame_used_direct_paste = false;
+
+constexpr int PtrProbeSlack  = 4;
+constexpr int PtrProbeWidth  = 40;
+constexpr int PtrProbeHeight = 40;
+
+struct GamePointerBox {
+	int bx = -PtrProbeSlack; // 包围框左上角，相对热点
+	int by = -PtrProbeSlack;
+	int bw = PtrProbeWidth;
+	int bh = PtrProbeHeight;
+};
+
+GamePointerBox game_pointer_box = {};
+std::vector<uint32_t> game_pointer_prev_frame;
+int game_pointer_prev_x      = 0;
+int game_pointer_prev_y      = 0;
+bool game_pointer_prev_valid = false;
+
+// 游戏自带指针（航海等直贴场景）：位置来自 INT 33h 驱动，样式与偏移随位置
+// 变化，所以每帧刷新一次箭头包围框再整框贴回。刷新靠差分——指针移动足够远后，
+// 上一帧新位置还是背景、这一帧是箭头，差分范围即当前箭头的范围。差分只用来
+// 求框、不逐像素判轮廓，因此不会出现"与背景同色的边缘被切掉"的残缺。
+void update_game_pointer(const uint32_t* source, const int source_width,
+                         const int hx, const int hy)
+{
+	const auto frame_pixels = static_cast<size_t>(source_width) * VgaHeight;
+	const auto snapshot = [&] {
+		game_pointer_prev_frame.assign(source, source + frame_pixels);
+		game_pointer_prev_x     = hx;
+		game_pointer_prev_y     = hy;
+		game_pointer_prev_valid = true;
+	};
+
+	// 移动不够远时旧框会和新框重叠，差分会被旧箭头污染，所以跳过刷新。
+	const bool moved_far =
+	        !game_pointer_prev_valid ||
+	        std::abs(hx - game_pointer_prev_x) >= PtrProbeWidth ||
+	        std::abs(hy - game_pointer_prev_y) >= PtrProbeHeight;
+
+	if (moved_far) {
+		if (!game_pointer_prev_valid ||
+		    game_pointer_prev_frame.size() != frame_pixels) {
+			snapshot();
+		} else {
+			const int ox = hx - PtrProbeSlack;
+			const int oy = hy - PtrProbeSlack;
+			int min_dx = PtrProbeWidth;
+			int max_dx = -1;
+			int min_dy = PtrProbeHeight;
+			int max_dy = -1;
+			int changed = 0;
+			for (int dy = 0; dy < PtrProbeHeight; ++dy) {
+				const int py = oy + dy;
+				if (py < 0 || py >= VgaHeight) {
+					continue;
+				}
+				for (int dx = 0; dx < PtrProbeWidth; ++dx) {
+					const int px = ox + dx;
+					if (px < 0 || px >= source_width) {
+						continue;
+					}
+					const auto idx = static_cast<size_t>(py) * source_width + px;
+					if (game_pointer_prev_frame[idx] != source[idx]) {
+						min_dx = std::min(min_dx, dx);
+						max_dx = std::max(max_dx, dx);
+						min_dy = std::min(min_dy, dy);
+						max_dy = std::max(max_dy, dy);
+						++changed;
+					}
 				}
 			}
+			constexpr int max_changed =
+			        PtrProbeWidth * PtrProbeHeight * 3 / 4;
+			if (changed >= 4 && changed <= max_changed && max_dx >= 0) {
+				constexpr int expand = 2;
+				int bw = (max_dx - min_dx + 1) + expand * 2;
+				int bh = (max_dy - min_dy + 1) + expand * 2;
+				if (bw > PtrProbeWidth) {
+					bw = PtrProbeWidth;
+				}
+				if (bh > PtrProbeHeight) {
+					bh = PtrProbeHeight;
+				}
+				game_pointer_box.bx = (min_dx - PtrProbeSlack) - expand;
+				game_pointer_box.by = (min_dy - PtrProbeSlack) - expand;
+				game_pointer_box.bw = bw;
+				game_pointer_box.bh = bh;
+			}
+			snapshot();
+		}
+	}
+
+	// 整框从低清帧贴回：框内所有像素照搬，箭头轮廓一定完整。
+	const int ox = hx + game_pointer_box.bx;
+	const int oy = hy + game_pointer_box.by;
+	for (int dy = 0; dy < game_pointer_box.bh; ++dy) {
+		for (int dx = 0; dx < game_pointer_box.bw; ++dx) {
+			note_pointer_pixel(ox + dx, oy + dy);
 		}
 	}
 }
@@ -9493,6 +9808,166 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		return (c >> 16 & 0xff) * 299u + (c >> 8 & 0xff) * 587u +
 		       (c & 0xff) * 114u;
 	};
+
+	// 低清参考缺失时的自举：港口/海面界面是静态的，进场景后游戏会把它整屏
+	// 重画一遍。等到"没有任何有效窗口 + 连续两帧画面完全一致"的那一帧，就把
+	// 当前画面当成参考图。这样既不需要 assets/original 里的截图，也天然避开
+	// 了淡入中、半绘制、以及叠着对话框的帧。
+	if (art.bootstrap_pending) {
+		bool clean = true;
+		for (size_t i = 0; i < window_rect_count; ++i) {
+			const auto& window = window_rects[i];
+			if (window.lost_frames != 0) {
+				continue;
+			}
+			if (frame_base_known && window.batch < frame_base_batch) {
+				continue;
+			}
+			clean = false;
+			break;
+		}
+		uint32_t checksum = 2166136261u;
+		if (clean && !scene_in_building) {
+			for (int y = 0; y < height; ++y) {
+				const auto* srow = row_at(y);
+				const auto* crow = art.cell_opaque.data() +
+				                   static_cast<size_t>(y) * width;
+				for (int x = 0; x < width; x += 2) {
+					if (crow[x] < HdScale * HdScale / 2) {
+						continue;
+					}
+					checksum = (checksum ^ (srow[x] & 0x00ffffffu)) *
+					           16777619u;
+				}
+			}
+		}
+		if (clean) {
+			++art.bootstrap_waited;
+			if (checksum == art.bootstrap_checksum) {
+				++art.bootstrap_frames;
+			} else {
+				art.bootstrap_checksum = checksum;
+				art.bootstrap_frames   = 1;
+			}
+		} else {
+			art.bootstrap_checksum = 0;
+			art.bootstrap_frames   = 0;
+			art.bootstrap_waited   = 0;
+		}
+		// 连续 8 帧逐像素一致才算"画面已经画完"。淡入时游戏逐档改调色板，
+		// 暗色档位可能被连续保持两三帧，只等两三帧会把暗屏当成参考图。
+		if (clean && art.bootstrap_frames >= 8) {
+			art.low.assign(static_cast<size_t>(width) * height, 0);
+			for (int y = 0; y < height; ++y) {
+				std::copy_n(row_at(y), width,
+				            art.low.begin() + static_cast<size_t>(y) * width);
+			}
+			// 文字格、数字格里的具体字符会随游戏进行而变，不能烘进参考图：
+			// 用这一格自己的底色填平，字符形状就不会被当成底图结构。这些
+			// 格子在后面的文字/数字管线里反正会被整格重画。
+			const auto flatten_cell = [&](const int cx, const int cy,
+			                              const int cw, const int ch) {
+				std::array<uint32_t, FrameScreenColors> colors = {};
+				std::array<int, FrameScreenColors> counts    = {};
+				int count = 0;
+				for (int y = std::max(0, cy);
+				     y < std::min(height, cy + ch); ++y) {
+					for (int x = std::max(0, cx);
+					     x < std::min(width, cx + cw); ++x) {
+						const auto color =
+						        art.low[static_cast<size_t>(y) * width + x] &
+						        0x00ffffffu;
+						auto slot = 0;
+						while (slot < count && colors[slot] != color) {
+							++slot;
+						}
+						if (slot == count) {
+							if (count >= FrameScreenColors) {
+								continue;
+							}
+							colors[count++] = color;
+						}
+						++counts[slot];
+					}
+				}
+				if (count == 0) {
+					return;
+				}
+				auto best = 0;
+				for (auto i = 1; i < count; ++i) {
+					if (counts[i] > counts[best]) {
+						best = i;
+					}
+				}
+				const auto fill = colors[best] & 0x00ffffffu;
+				for (int y = std::max(0, cy);
+				     y < std::min(height, cy + ch); ++y) {
+					for (int x = std::max(0, cx);
+					     x < std::min(width, cx + cw); ++x) {
+						art.low[static_cast<size_t>(y) * width + x] = fill;
+					}
+				}
+			};
+			// 文字格、数字格的坐标是内容坐标（不含顶部 40 像素黑边）。
+			for (const auto& cell : text_cells) {
+				flatten_cell(cell.x - art.x,
+				             ContentYOffset + cell.y - art.y,
+				             TextGlyphWidth, TextGlyphHeight);
+			}
+			for (const auto& cell : ascii_cells) {
+				flatten_cell(cell.x - art.x,
+				             ContentYOffset + cell.y - art.y,
+				             AsciiGlyphWidth, AsciiGlyphHeight);
+			}
+			build_scene_palette(art);
+			// 港口/海面框体是满 16 色调色板；淡入中的暗屏、建筑内景等画面
+			// 颜色会明显变少。用"接近满调色板"当最后一道门，免得把暗屏或
+			// 别的界面当成参考图。
+			if (art.palette.size() + 2 >= ShopPictureMaxPalette) {
+				art.bootstrap_pending = false;
+				diag("FRAMEBOOT %s palette=%d frames=%d waited=%d",
+				     art.name.c_str(),
+				     static_cast<int>(art.palette.size()),
+				     static_cast<int>(art.bootstrap_frames),
+				     static_cast<int>(art.bootstrap_waited));
+				LOG_MSG("SEA2HD: Bootstrapped scene reference %s from screen",
+				        art.name.c_str());
+			} else {
+				// 这一帧不可用：清掉，下一帧重新等。
+				art.low.clear();
+				art.palette.clear();
+				art.classes.clear();
+				art.class_pixels.clear();
+				art.bootstrap_frames   = 0;
+				art.bootstrap_waited   = 0;
+				art.bootstrap_checksum = 0;
+			}
+		}
+	}
+	if (art.low.empty() && !art.direct_paste) {
+		return;  // 自举还没成功：这一帧保持游戏原像素
+	}
+
+	// 记下这张底图的参考像素，供下面"被标成遮挡、其实没被改动"的格子照常
+	// 换高清，也供 window_restore_pixels 判断哪些像素才是真的被重画过。
+	if (!art.low.empty()) {
+		for (int y = 0; y < height; ++y) {
+			const int sy = art.y + y;
+			if (sy < 0 || sy >= VgaHeight) {
+				continue;
+			}
+			for (int x = 0; x < width; ++x) {
+				const int sx = art.x + x;
+				if (sx < 0 || sx >= VgaWidth) {
+					continue;
+				}
+				const auto index = static_cast<size_t>(sy) * VgaWidth + sx;
+				frame_reference_low[index] =
+				        art.low[static_cast<size_t>(y) * width + x];
+				frame_reference_valid[index] = 1;
+			}
+		}
+	}
 
 	// 游戏内窗口（对话框、面板）的矩形来自 VGA 写追踪，见 window_rects：
 	// 那是"游戏自己写了哪块显存"的直接证据，与颜色无关。整块矩形直接排除，
@@ -9548,6 +10023,79 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		          candidate.x1 + 1 - art.x, candidate.y1 + 1 - art.y);
 	}
 
+	// 第3/4层占位格。这些格子一定会被上层整块盖掉，这里不必判定归属，
+	// 后面直接铺高清底图（上层素材透明处正好露出高清底色）。没有占位时
+	// 整块掩码都不建，newgame 等场景零开销。
+	static std::vector<uint8_t> claim_mask;
+	if (layer_claim_count > 0) {
+		claim_mask.assign(static_cast<size_t>(width) * height, 0);
+		for (size_t i = 0; i < layer_claim_count; ++i) {
+			const auto& claim = layer_claims[i];
+			const int cx0 = std::max(0, claim.x - art.x);
+			const int cy0 = std::max(0, claim.y - art.y);
+			const int cx1 = std::min(width, claim.x - art.x + claim.width);
+			const int cy1 = std::min(height, claim.y - art.y + claim.height);
+			for (int y = cy0; y < cy1; ++y) {
+				auto* row = claim_mask.data() + static_cast<size_t>(y) * width;
+				std::fill(row + cx0, row + cx1, static_cast<uint8_t>(1));
+			}
+		}
+	} else {
+		claim_mask.clear();
+	}
+
+	// 航海整屏底图：识别定案后直接贴，不做颜色类学习与逐格守卫。进入场景
+	// 时游戏会把整屏框体重画一遍，这一帧不可能有对话框/菜单压住；之后出现
+	// 的窗口由 window_mask 排除，window_restore_pixels() 负责还原游戏像素。
+	if (art.direct_paste) {
+		static bool direct_logged = false;
+		const int direct_stride   = width * HdScale;
+		for (int y = 0; y < height; ++y) {
+			const auto* crow = art.cell_opaque.data() +
+			                   static_cast<size_t>(y) * width;
+			const auto* hrow = art.high.data() +
+			                   static_cast<size_t>(y * HdScale) *
+			                           direct_stride;
+			auto* drow = destination +
+			             static_cast<size_t>(art.y + y) * HdScale *
+			                     destination_stride +
+			             art.x * HdScale;
+			for (int x = 0; x < width; ++x) {
+				if (crow[x] < HdScale * HdScale / 2) {
+					continue;
+				}
+				// 第1层不看覆盖关系：窗口矩形内也照画高清底图，由第2层
+				// window_restore_pixels() 把真正被重画的像素盖回去。
+				const auto* tile = hrow + x * HdScale;
+				auto* block      = drow + x * HdScale;
+				for (int dy = 0; dy < HdScale; ++dy) {
+					const auto* src =
+					        tile + static_cast<size_t>(dy) * direct_stride;
+					auto* out = block +
+					            static_cast<size_t>(dy) *
+					                    destination_stride;
+					for (int dx = 0; dx < HdScale; ++dx) {
+						if ((src[dx] >> 24) >= 128) {
+							out[dx] = src[dx] & 0x00ffffffu;
+						}
+					}
+				}
+				const int sx = art.x + x;
+				const int sy = art.y + y;
+				if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
+					hd_art_mask[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
+				}
+			}
+		}
+		frame_used_direct_paste = true;
+		if (!direct_logged) {
+			direct_logged = true;
+			diag("SEA2HD: SEADIRECT frame=%u",
+			     static_cast<unsigned>(composite_count));
+		}
+		return;
+	}
+
 	// 第一遍：收集这一帧实际用到的颜色。整屏底图是 16 色画面，换调色板、
 	// 淡入都只是把整份调色板整体换色，颜色种数不变。
 	const int class_count = static_cast<int>(art.palette.size());
@@ -9560,8 +10108,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		const auto* crow = art.cell_opaque.data() +
 		                   static_cast<size_t>(y) * width;
 		for (int x = 0; x < width; ++x) {
-			const auto index = static_cast<size_t>(y) * width + x;
-			if (crow[x] < HdScale * HdScale / 2 || window_mask[index] != 0) {
+			if (crow[x] < HdScale * HdScale / 2) {
 				continue;
 			}
 			const auto color = srow[x] & 0x00ffffffu;
@@ -9594,8 +10141,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		                   static_cast<size_t>(y) * width;
 		const auto* cls = art.classes.data() + static_cast<size_t>(y) * width;
 		for (int x = 0; x < width; ++x) {
-			const auto index = static_cast<size_t>(y) * width + x;
-			if (crow[x] < HdScale * HdScale / 2 || window_mask[index] != 0) {
+			if (crow[x] < HdScale * HdScale / 2) {
 				continue;
 			}
 			const auto color  = srow[x] & 0x00ffffffu;
@@ -9732,7 +10278,12 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		if (cls_id >= class_count || !class_trusted[cls_id]) {
 			return false;
 		}
-		if (run >= FrameOverlayRunLength && color != reference) {
+		// 帧缓冲像素与参考图逐像素相同：这里就是底图本身，直接算作属于底图。
+		// 稳态画面绝大多数格子都走这一条，省掉下面的颜色类遍历。
+		if (color == reference) {
+			return true;
+		}
+		if (run >= FrameOverlayRunLength) {
 			for (auto slot = 0; slot < screen_color_count; ++slot) {
 				if (overlay_color[slot] && screen_colors[slot] == color) {
 					return false;
@@ -9870,8 +10421,12 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	};
 	const auto rect_is_overlay = [&](const int x0, const int y0, const int x1,
 	                                 const int y1) {
-		int samples  = 0;
-		int mismatch = 0;
+		// 采样总数上界（每 2 像素一格）。用来在结论已经不可能翻转时提前收工。
+		const int total_upper =
+		        ((x1 - x0 + 1) / 2) * ((y1 - y0 + 1) / 2);
+		int samples   = 0;
+		int mismatch  = 0;
+		int processed = 0;
 		for (int y = y0; y < y1; y += 2) {
 			const auto* srow = row_at(y);
 			const auto* crow = art.cell_opaque.data() +
@@ -9879,6 +10434,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			const auto* cls = art.classes.data() +
 			                  static_cast<size_t>(y) * width;
 			for (int x = x0; x < x1; x += 2) {
+				++processed;
 				if (crow[x] < HdScale * HdScale / 2) {
 					continue;
 				}
@@ -9908,18 +10464,56 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 				                     0x00ffffffu)) {
 					++mismatch;
 				}
+				// 提前收工：剩余采样无论怎么分布，结论都已经定死。
+				//   遮挡：失配数已超过"全部采样都算作采样"时的阈值；
+				//   不遮挡：剩余采样全部失配也达不到阈值。
+				if (mismatch * 100 > total_upper * WindowRectOccludePercent) {
+					return true;
+				}
+				if (samples != 0 &&
+				    (mismatch + (total_upper - processed)) * 100 <=
+				            samples * WindowRectOccludePercent) {
+					return false;
+				}
 			}
 		}
 		return samples != 0 &&
 		       mismatch * 100 > samples * WindowRectOccludePercent;
 	};
 
+	// 复用上一帧的逐窗口判定：源帧区域、窗口集合与指针位置都没变时，
+	// rect_is_overlay 的结果必然相同，整块扫描全部省掉。
+	bool reuse_overlay = false;
+	if (overlay_signature_valid &&
+	    overlay_signature_art == art.low.data() &&
+	    overlay_signature_pointer ==
+	            (pointer.available
+	                     ? (static_cast<uint32_t>(pointer.x) << 16) |
+	                               pointer.y
+	                     : 0xffffffffu) &&
+	    overlay_signature_windows == window_set_hash() &&
+	    overlay_signature_pixels.size() ==
+	            static_cast<size_t>(width) * height) {
+		reuse_overlay = true;
+		for (int y = 0; y < height && reuse_overlay; ++y) {
+			const auto* srow = row_at(y);
+			const auto* prow =
+			        overlay_signature_pixels.data() +
+			        static_cast<size_t>(y) * width;
+			if (std::memcmp(srow, prow,
+			                static_cast<size_t>(width) * sizeof(uint32_t)) !=
+			    0) {
+				reuse_overlay = false;
+			}
+		}
+	}
+
 	window_occludes_valid = true;
 	window_occludes.fill(0);
 	int rect_kept    = 0;
 	int rect_skipped = 0;
 	for (size_t i = 0; i < window_rect_count; ++i) {
-		const auto& window = window_rects[i];
+		auto& window = window_rects[i];
 		if (window.lost_frames != 0 ||
 		    (frame_base_known && window.batch < frame_base_batch)) {
 			continue;
@@ -9931,11 +10525,36 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		if (x1 <= x0 || y1 <= y0) {
 			continue;
 		}
-		if (rect_is_overlay(x0, y0, x1, y1)) {
+		if (reuse_overlay ? (window.occlude_last != 0)
+		                  : false) {
+			window.occlude_last = 1;
 			window_occludes[i] = 1;
 			++rect_kept;
 			continue;
 		}
+		if (!reuse_overlay) {
+			// 逐行带判定，而不是整块一刀切：对话框展开 / 收起时，写入矩形
+			// 已经覆盖整块，但画面里只有一部分真的被面板盖住。整块一律停画
+			// 会让还没盖到的地方提前掉回 4 倍原始像素；按带判定则只停那些
+			// 确实被盖住的带。
+			bool any_overlay = false;
+			for (int by = y0; by < y1; by += WindowBandHeight) {
+				const int by1 = std::min(y1, by + WindowBandHeight);
+				if (rect_is_overlay(x0, by, x1, by1)) {
+					any_overlay = true;
+				} else {
+					unmask_rect(x0, by, x1, by1);
+					++rect_skipped;
+				}
+			}
+			if (any_overlay) {
+				window.occlude_last = 1;
+				window_occludes[i] = 1;
+				++rect_kept;
+				continue;
+			}
+		}
+		window.occlude_last = 0;
 		// 其实只是框体自己被重画了那一片：不遮挡，高清照画。
 		unmask_rect(x0, y0, x1, y1);
 		++rect_skipped;
@@ -9945,7 +10564,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			     static_cast<unsigned>(composite_count));
 		}
 	}
-	for (const auto& candidate : window_candidates) {
+	for (auto& candidate : window_candidates) {
 		if (!candidate.used ||
 		    (frame_base_known && candidate.batch < frame_base_batch)) {
 			continue;
@@ -9963,9 +10582,46 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		if (x1 <= x0 || y1 <= y0) {
 			continue;
 		}
-		if (!rect_is_overlay(x0, y0, x1, y1)) {
-			unmask_rect(x0, y0, x1, y1);
+		const bool is_overlay = reuse_overlay
+		                                ? (candidate.occlude_last != 0)
+		                                : false;
+		candidate.occlude_last = is_overlay ? 1 : 0;
+		if (reuse_overlay) {
+			if (!is_overlay) {
+				unmask_rect(x0, y0, x1, y1);
+			}
+			continue;
 		}
+		bool any_overlay = false;
+		for (int by = y0; by < y1; by += WindowBandHeight) {
+			const int by1 = std::min(y1, by + WindowBandHeight);
+			if (rect_is_overlay(x0, by, x1, by1)) {
+				any_overlay = true;
+			} else {
+				unmask_rect(x0, by, x1, by1);
+			}
+		}
+		candidate.occlude_last = any_overlay ? 1 : 0;
+	}
+
+	// 本帧重新判过了：把这张底图的源像素与窗口集合记下来，下一帧若完全
+	// 没变就直接复用上面的结论。
+	if (!reuse_overlay) {
+		overlay_signature_pixels.resize(
+		        static_cast<size_t>(width) * height);
+		for (int y = 0; y < height; ++y) {
+			std::memcpy(overlay_signature_pixels.data() +
+			                    static_cast<size_t>(y) * width,
+			            row_at(y),
+			            static_cast<size_t>(width) * sizeof(uint32_t));
+		}
+		overlay_signature_art     = art.low.data();
+		overlay_signature_windows = window_set_hash();
+		overlay_signature_pointer =
+		        pointer.available
+		                ? (static_cast<uint32_t>(pointer.x) << 16) | pointer.y
+		                : 0xffffffffu;
+		overlay_signature_valid = true;
 	}
 
 	// 六个角色头像的装饰外框（含右、下阴影）是底图 graph2 自带的一部分。
@@ -10015,6 +10671,37 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		}
 		return false;
 	};
+	// 六固定头像框本体：这一块由第2层的高清立绘负责覆盖。只要该框此刻确实
+	// 还显示着立绘（matched_last 且场景仍在头像选择态），第1层就不必逐格做
+	// 颜色类判定——直接照底图换高清，立绘随后盖在上面。素材若有透明像素，
+	// 底图正好从下面露出来，不会留下低清空洞。
+	const auto in_painted_portrait_body = [&](const int sx, const int sy) {
+		if (!portrait_scene_active) {
+			return false;
+		}
+		for (size_t i = 0; i < portrait_frames.size(); ++i) {
+			const auto* command = portrait_frames[i];
+			if (command == nullptr || !command->matched_last) {
+				continue;
+			}
+			const int px = static_cast<int>(command->x);
+			const int py = static_cast<int>(command->y) + ContentYOffset;
+			if (sx >= px && sx < px + Kao64Width && sy >= py &&
+			    sy < py + Kao64Height) {
+				// 立绘层会跳过被指针 / 对话框 / 面板盖住的像素（covered）。
+				// 这些像素第1层不能顺手铺底图：立绘不会覆盖它们，露出来的
+				// 就是高清底图，而不是游戏自己画的指针或面板。
+				const auto lx = sx - px;
+				const auto ly = sy - py;
+				if (command->covered[static_cast<size_t>(ly) * Kao64Width + lx] !=
+				    0) {
+					return false;
+				}
+				return true;
+			}
+		}
+		return false;
+	};
 	const auto is_overlay_color = [&](const uint32_t color) {
 		for (auto slot = 0; slot < screen_color_count; ++slot) {
 			if (screen_colors[slot] == color && overlay_color[slot]) {
@@ -10042,6 +10729,12 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	CellTally right_tally = {};
 	int considered         = 0;
 	int guarded            = 0;
+	// 窗口 / 候选矩形内部的格子统计：用来确认矩形里到底有多少格没换高清、
+	// 是被哪一道判定挡住的（素材透明 / 逐格守卫）。
+	int win_cells          = 0;
+	int win_drawn          = 0;
+	int win_guard          = 0;
+	int win_opaque         = 0;
 	const int high_stride = width * HdScale;
 	for (int y = 0; y < height; ++y) {
 		const auto* crow = art.cell_opaque.data() +
@@ -10072,56 +10765,91 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		             art.x * HdScale;
 		for (int x = 0; x < width; ++x) {
 			const auto index = static_cast<size_t>(y) * width + x;
+			const bool in_window = window_mask[index] != 0;
 			if (crow[x] < HdScale * HdScale / 2) {
+				if (in_window) {
+					++win_opaque;
+				}
 				continue;  // 素材本身透明的格子
 			}
 			const int sx = art.x + x;
+			const int sy = art.y + y;
+			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
+			// 直接铺高清底图。这是“减少相互遮挡计算量”的主要收益点。
+			const bool claimed = !claim_mask.empty() && claim_mask[index] != 0;
 			CellTally* tally = nullptr;
 			if (sx < 96) {
 				tally = &left_tally;
 			} else if (sx >= 480) {
 				tally = &right_tally;
 			}
-			if (tally != nullptr) {
-				++tally->candidate;
-			}
-			if (window_mask[index] != 0) {
+			if (!claimed) {
 				if (tally != nullptr) {
+					++tally->candidate;
+				}
+				if (window_mask[index] != 0 && tally != nullptr) {
 					++tally->window;
 				}
-				continue;  // 中央动态窗口 / 对话框 / 菜单压住的格子
-			}
-			++considered;
-			// 指针只在此登记候选像素，不参与本函数的遮挡与叠加判定，
-			// 合成最后统一由 draw_pointer_overlay() 覆盖到最上层。
-			// 判据是"这一格的颜色已经不是它那个参考颜色类的本色"：实机与
-			// 参考图的调色板是整体置换的，按参考色逐像素比 RGB 会几乎全中，
-			// 把整个指针方框都登记成低清（箭头周围一圈低清像素）。逐类比对
-			// 本色则只留下真正不属于底图的像素，也就是箭头本体。
-			if (pointer_over_picture && pointer.inside_draw(sx, art.y + y) &&
-			    !belongs(cls[x], srow[x] & 0x00ffffffu, run_row[x],
-			             lrow[x] & 0x00ffffffu)) {
-				note_pointer_pixel(sx, art.y + y);
-			}
-			// 结构判定：这一格是否仍属于参考图里它那个颜色类。对话框、
-			// 人物属性面板、头像、指针都不属于任何可信类，保持游戏原样；
-			// 判据与色调无关，换调色板、淡入、整体偏色都不会误判。
-			if (!belongs(cls[x], srow[x] & 0x00ffffffu, run_row[x],
-			             lrow[x] & 0x00ffffffu)) {
-				// 头像装饰外框是底图的一部分：点击时被高亮色重画会导致
-				// 颜色一时对不上，这里仍按底图换高清，避免整圈短暂掉低清。
-				const auto color = srow[x] & 0x00ffffffu;
-				if (!(in_portrait_frame_ring(sx, art.y + y) &&
-				      !is_overlay_color(color))) {
-					if (tally != nullptr) {
-						++tally->guard;
+				if (in_window) {
+					++win_cells;
+				}
+				// 底层高清照画：窗口矩形只是"游戏写过这块显存"的粗略包围盒，
+				// 矩形里往往大半仍是没被改动的底图（面板只占其中一部分）。
+				// 第1层完全不看覆盖关系：窗口内也照画高清，谁盖住谁由第2层
+				// window_restore_pixels() 决定。逐格守卫只用来挡住底图之外
+				// 的杂物（指针等），不再拿它决定窗口区域画不画。
+				++considered;
+				// 已画出高清立绘的六固定头像框本体由第2层覆盖：第1层在这里不再
+				// 做逐格颜色类判定，直接照底图换高清（立绘随后盖在上面）。
+				if (!in_painted_portrait_body(sx, sy)) {
+					// 这一格是不是底图本身。第1层无论是否在窗口里都算一次，
+					// 结果记进 frame_map_keep：第2层恢复窗口像素时据此保留
+					// 高清，不再因为海面波动、调色板轮转把底图误判成窗口内容。
+					const bool map_belongs =
+					        belongs(cls[x], srow[x] & 0x00ffffffu,
+					                run_row[x], lrow[x] & 0x00ffffffu);
+					if (map_belongs && sx >= 0 && sx < VgaWidth &&
+					    sy >= 0 && sy < VgaHeight) {
+						frame_map_keep[static_cast<size_t>(sy) * VgaWidth +
+						               sx] = 1;
 					}
-					++guarded;
-					continue;
+					// 指针只在此登记候选像素，不参与本函数的遮挡与叠加判定，
+					// 合成最后统一由 draw_pointer_overlay() 覆盖到最上层。
+					// 判据是"这一格的颜色已经不是它那个参考颜色类的本色"：实机与
+					// 参考图的调色板是整体置换的，按参考色逐像素比 RGB 会几乎全中，
+					// 把整个指针方框都登记成低清（箭头周围一圈低清像素）。逐类比对
+					// 本色则只留下真正不属于底图的像素，也就是箭头本体。
+					if (pointer_over_picture && pointer.inside_draw(sx, sy) &&
+					    !map_belongs) {
+						note_pointer_pixel(sx, sy);
+					}
+					// 结构判定：这一格是否仍属于参考图里它那个颜色类。指针、
+					// 杂物不属于任何可信类，保持游戏原样；窗口区域不在此列，
+					// 第1层照画高清，覆盖交给第2层。判据与色调无关，换调色板、
+					// 淡入、整体偏色都不会误判。
+					if (!in_window && !map_belongs) {
+						// 头像装饰外框是底图的一部分：点击时被高亮色重画会导致
+						// 颜色一时对不上，这里仍按底图换高清，避免整圈短暂掉低清。
+						const auto color = srow[x] & 0x00ffffffu;
+						if (!(in_portrait_frame_ring(sx, sy) &&
+						      !is_overlay_color(color))) {
+							if (tally != nullptr) {
+								++tally->guard;
+							}
+							++guarded;
+							if (in_window) {
+								++win_guard;
+							}
+							continue;
+						}
+					}
 				}
 			}
 			if (tally != nullptr) {
 				++tally->ok;
+			}
+			if (in_window && !claimed) {
+				++win_drawn;
 			}
 			const auto* tile = hrow + x * HdScale;
 			auto* block      = drow + x * HdScale;
@@ -10138,7 +10866,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 				}
 			}
 			// 记下这一格真的画了高清：窗口恢复靠它跳过已换成高清的区域。
-			const int sy = art.y + y;
 			if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
 				hd_art_mask[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
 			}
@@ -10164,6 +10891,18 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			     keep_percent,
 			     considered, fit_identity ? 1 : 0, fit[0].gain, fit[1].gain,
 			     fit[2].gain, fit[0].offset, fit[1].offset, fit[2].offset,
+			     static_cast<unsigned>(composite_count));
+		}
+	}
+	// 窗口矩形内的换高清情况：矩形里大面积没换高清就是残余低清的直接来源，
+	// 这里把原因拆开（素材透明 / 逐格守卫拒绝 / 已换高清）打出来。
+	if (win_cells > 0) {
+		static int logged_key = -1;
+		const int key = win_drawn * 10 + win_guard + win_opaque % 7;
+		if (key != logged_key || composite_count % 60 == 0) {
+			logged_key = key;
+			diag("WINTALLY cells=%d drawn=%d guard=%d opaque=%d frame=%u",
+			     win_cells, win_drawn, win_guard, win_opaque,
 			     static_cast<unsigned>(composite_count));
 		}
 	}
@@ -11387,6 +12126,50 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 	}
 }
 
+// 第3/4层占位：在底层（第1/2层）绘制之前，把本帧确实存在的计算器与是否
+// 选择框矩形登记下来，底层在那块区域就不再做逐格归属判定。
+//
+// 这里用上一帧已确认的位置做一次整块核对，核对不过就不占位。核对是局部
+// 比对（一到两张图），比让底层在那块区域逐格跑 belongs() 便宜；位置刚变化
+// 的那一帧最多漏占一次，画面不受影响。
+void plan_layer_claims(const uint32_t* source, const int source_width)
+{
+	clear_layer_claims();
+	if (source_width != VgaWidth) {
+		return;
+	}
+	if (sea2_scene == Sea2Scene::Port) {
+		preload_graph_arts();
+		for (const auto& art : graph_arts) {
+			if (art.x < 0 || art.y < 0 || art.x + art.width > VgaWidth ||
+			    art.y + art.height > VgaHeight) {
+				continue;
+			}
+			if (graph_match_percent(art, source, source_width, art.x,
+			                        art.y) < GraphMatchMinPercent) {
+				continue;
+			}
+			add_layer_claim(art.x, art.y, art.width, art.height);
+		}
+	}
+	preload_yesno_art();
+	if (yesno_arts[0].width > 0 && yesno_x >= 0 && yesno_y >= 0 &&
+	    yesno_x + yesno_arts[0].width <= VgaWidth &&
+	    yesno_y + yesno_arts[0].height <= VgaHeight) {
+		for (int state = 0; state < YesNoStateCount; ++state) {
+			if (yesno_arts[state].width <= 0) {
+				continue;
+			}
+			if (graph_match_percent(yesno_arts[state], source, source_width,
+			                        yesno_x, yesno_y) >= YesNoMatchPercent) {
+				add_layer_claim(yesno_x, yesno_y, yesno_arts[state].width,
+				                yesno_arts[state].height);
+				break;
+			}
+		}
+	}
+}
+
 // 逐张比对当前画面：按“参考颜色分组 → 当前帧主导颜色”的一一对应来认，
 // 淡入到一半（调色板变暗但颜色之间的对应关系还在）就能认出这张画。不同建筑
 // 的画内容不同，同一帧最多只会命中一张。
@@ -11423,10 +12206,8 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 			                             destination_stride);
 			draw_port_picture(source, source_width, destination,
 			                  destination_stride);
-			// 港口的子场景（建筑内）会出现计算器这类整块位图窗口，画在
-			// 框体高清之上；它压住哪块就哪块换成高清。
-			draw_graph_pictures(source, source_width, destination,
-			                    destination_stride);
+			// 计算器属于第3层，必须画在第2层立绘之后（见 SEA2_HD_Composite），
+			// 不在这里画。
 			break;
 		case Sea2Scene::Sailing:
 			draw_sea_picture(source, source_width, destination,
@@ -11704,6 +12485,10 @@ void drop_scene_text_state()
 	}
 	vga_write_planes.fill(0);
 	vga_write_dirty = false;
+	// 场景一起重来，跨批累积的写入也不能带到新场景里。
+	vga_write_accum.fill(0);
+	vga_write_accum_batches = 0;
+	vga_write_accum_still   = 0;
 	// 新场景没有旧画面的绘制次序概念，遮挡判定全部从头开始。
 	frame_base_batch     = 0;
 	frame_base_known     = false;
@@ -11923,10 +12708,21 @@ void window_merge_candidate(const int x0, const int y0, const int x1,
 		}
 		if (x0 <= candidate.x1 && x1 >= candidate.x0 && y0 <= candidate.y1 &&
 		    y1 >= candidate.y0) {
-			candidate.x0 = std::min(candidate.x0, x0);
-			candidate.y0 = std::min(candidate.y0, y0);
-			candidate.x1 = std::max(candidate.x1, x1);
-			candidate.y1 = std::max(candidate.y1, y1);
+			const int nx0 = std::min(candidate.x0, x0);
+			const int ny0 = std::min(candidate.y0, y0);
+			const int nx1 = std::max(candidate.x1, x1);
+			const int ny1 = std::max(candidate.y1, y1);
+			// 矩形只要还在长大，就说明界面还在展开：重新开始计稳定帧数。
+			// 同尺寸的重复绘制（文字、指针）不算变化。
+			if (nx0 != candidate.x0 || ny0 != candidate.y0 ||
+			    nx1 != candidate.x1 || ny1 != candidate.y1) {
+				candidate.resized       = 1;
+				candidate.stable_frames = 0;
+			}
+			candidate.x0 = nx0;
+			candidate.y0 = ny0;
+			candidate.x1 = nx1;
+			candidate.y1 = ny1;
 			// 同一扇窗口可能分几帧画完：取最早的绘制次序与批次，窗口内的
 			// 文字只要是在填充之后 blit 的，order 就一定比它大。
 			candidate.order = std::min(candidate.order, vga_write_order);
@@ -11967,7 +12763,7 @@ void window_merge_candidate(const int x0, const int y0, const int x1,
 
 // 把累积的写入位图切成"同宽、连续多行"的矩形。只有一行的填充（文字行）会
 // 因为高度不足被丢掉。
-void window_extract_write_rects()
+int window_extract_write_rects(const uint8_t* planes)
 {
 	struct Span {
 		int x0;
@@ -11978,18 +12774,105 @@ void window_extract_write_rects()
 	std::array<Span, 32> open = {};
 	size_t open_count = 0;
 	int extracted     = 0;
+	int dropped       = 0;
 
 	const auto close_span = [&](const Span& span) {
 		const int px0 = span.x0 * 8;
 		const int px1 = (span.x1 + 1) * 8 - 1;
 		const int py0 = span.y0;
 		const int py1 = span.y1;
-		if (px1 - px0 + 1 >= WindowMinWidthPx &&
-		    py1 - py0 + 1 >= WindowMinHeightPx) {
+		const int sw  = px1 - px0 + 1;
+		const int sh  = py1 - py0 + 1;
+		if (sw >= WindowMinWidthPx && sh >= WindowMinHeightPx) {
 			++extracted;
 			window_merge_candidate(px0, py0, px1, py1);
+			return;
+		}
+		// 诊断：被尺寸门槛刷掉的 span。属性面板若只是一些"又宽又矮"的横条
+		// 或"又高又窄"的竖条，就会在这里被丢掉，窗口识别从起点失败。
+		if (sw >= WindowMinWidthPx || sh >= WindowMinHeightPx) {
+			++dropped;
+			if (dropped <= 4) {
+				diag("WINSPANDROP x=%d y=%d w=%d h=%d frame=%u", px0, py0, sw,
+				     sh, static_cast<unsigned>(composite_count));
+			}
 		}
 	};
+
+	// 诊断：先把这一批写入的整体形状统计出来。属性面板这类界面若连一整行
+	// 48 像素的连续填充都凑不出来，或者只是零星写了几个平面，窗口识别在
+	// 起点就失败了，后面一条 WINCAND 都不会出现。
+	struct WriteProbe {
+		int rows          = 0;
+		int long_rows     = 0;
+		int short_rows    = 0;
+		int full_bytes    = 0;
+		int partial_bytes = 0;
+		int max_run       = 0;
+		int x0            = VgaWidth;
+		int y0            = VgaHeight;
+		int x1            = -1;
+		int y1            = -1;
+	};
+	WriteProbe probe = {};
+	for (int row = 0; row < WindowWriteRows; ++row) {
+		const int base = row * WindowWriteColumns;
+		int any        = 0;
+		int longest    = 0;
+		int run        = 0;
+		for (int col = 0; col < WindowWriteColumns; ++col) {
+			const auto mask = planes[base + col];
+			if (mask == 0) {
+				run = 0;
+				continue;
+			}
+			++any;
+			if (mask == 0x0f) {
+				++probe.full_bytes;
+				++run;
+				longest = std::max(longest, run);
+			} else {
+				++probe.partial_bytes;
+				run = 0;
+			}
+			const int px0 = col * 8;
+			probe.x0      = std::min(probe.x0, px0);
+			probe.x1      = std::max(probe.x1, px0 + 7);
+		}
+		if (any == 0) {
+			continue;
+		}
+		++probe.rows;
+		probe.y0      = std::min(probe.y0, row);
+		probe.y1      = std::max(probe.y1, row);
+		probe.max_run = std::max(probe.max_run, longest);
+		if (longest >= WindowFillRunBytes) {
+			++probe.long_rows;
+		} else {
+			++probe.short_rows;
+		}
+	}
+	static uint64_t probe_last_key   = 0;
+	static uint32_t probe_last_frame = 0;
+	const uint64_t probe_key =
+	        (static_cast<uint64_t>(probe.rows) << 56) ^
+	        (static_cast<uint64_t>(probe.long_rows) << 48) ^
+	        (static_cast<uint64_t>(probe.full_bytes) << 32) ^
+	        (static_cast<uint64_t>(probe.partial_bytes) << 20) ^
+	        (static_cast<uint64_t>(probe.max_run) << 12) ^
+	        (static_cast<uint64_t>(probe.x0 >> 3) << 30) ^
+	        (static_cast<uint64_t>(probe.y0) << 18) ^
+	        (static_cast<uint64_t>(probe.x1 >> 3)) ^
+	        static_cast<uint64_t>(probe.y1);
+	if (probe.rows > 0 && probe_key != probe_last_key &&
+	    composite_count - probe_last_frame >= 8) {
+		probe_last_key   = probe_key;
+		probe_last_frame = composite_count;
+		diag("WINPROBE rows=%d long=%d short=%d full=%d part=%d maxrun=%d box=%d,%d-%d,%d frame=%u",
+		     probe.rows, probe.long_rows, probe.short_rows, probe.full_bytes,
+		     probe.partial_bytes, probe.max_run, probe.x0, probe.y0, probe.x1,
+		     probe.y1, static_cast<unsigned>(composite_count));
+	}
 
 	for (int row = 0; row < WindowWriteRows; ++row) {
 		struct Run {
@@ -12001,13 +12884,13 @@ void window_extract_write_rects()
 		const int base = row * WindowWriteColumns;
 		int col = 0;
 		while (col < WindowWriteColumns) {
-			if (vga_write_planes[base + col] != 0x0f) {
+			if (planes[base + col] != 0x0f) {
 				++col;
 				continue;
 			}
 			const int start = col;
 			while (col < WindowWriteColumns &&
-			       vga_write_planes[base + col] == 0x0f) {
+			       planes[base + col] == 0x0f) {
 				++col;
 			}
 			if (col - start >= WindowFillRunBytes && run_count < runs.size()) {
@@ -12074,6 +12957,7 @@ void window_extract_write_rects()
 		diag("WINRECTS rects=%d frame=%u", extracted,
 		     static_cast<unsigned>(composite_count));
 	}
+	return extracted;
 }
 
 void window_register(const int x, const int y, const int width,
@@ -12082,6 +12966,8 @@ void window_register(const int x, const int y, const int width,
                      const uint32_t* source, const int source_width,
                      const int source_height)
 {
+	// 窗口进出会让上一帧的遮挡判定缓存失真，直接作废。
+	overlay_signature_valid = false;
 	WindowRect* target = nullptr;
 	for (size_t i = 0; i < window_rect_count; ++i) {
 		auto& window = window_rects[i];
@@ -12307,6 +13193,46 @@ void window_verify(const uint32_t* source, const int source_width,
 			continue;
 		}
 		window.hidden_frames = 0;
+		// 纸色几乎完全消失：这个矩形记录的填充色在画面里已经基本不存在，
+		// 说明对应的面板早就关掉了，只是边框采样点恰好还和底图纹理对得上
+		// （地图形状、装饰边框）。这种记录若留着，窗口恢复会把整块区域钉在
+		// 4 倍原始像素上——也就是"关闭属性框后残留大块低清"。面板还在时纸色
+		// 占比至少有百分之十几，1% 的门槛不会误伤。
+		if (window.paper != 0) {
+			const auto paper_like = [](const uint32_t a, const uint32_t b) {
+				int sum = 0;
+				for (auto shift = 0; shift < 24; shift += 8) {
+					const auto x = static_cast<int>((a >> shift) & 0xff);
+					const auto y = static_cast<int>((b >> shift) & 0xff);
+					sum += x > y ? x - y : y - x;
+				}
+				return sum <= 12;
+			};
+			const int px0 = std::max(0, window.x);
+			const int py0 = std::max(0, window.y);
+			const int px1 = std::min(source_width, window.x + window.width);
+			const int py1 = std::min(source_height, window.y + window.height);
+			int paper_samples = 0;
+			int paper_hits    = 0;
+			for (int sy = py0; sy < py1; sy += 2) {
+				const auto* row = source + static_cast<size_t>(sy) * source_width;
+				for (int sx = px0; sx < px1; sx += 2) {
+					++paper_samples;
+					if (paper_like(row[sx] & 0x00ffffffu, window.paper)) {
+						++paper_hits;
+					}
+				}
+			}
+			if (paper_samples >= 64 && paper_hits * 100 < paper_samples) {
+				++window.lost_frames;
+				if (window.lost_frames >= WindowLostFrames) {
+					diag("WINDROP x=%d y=%d w=%d h=%d why=paper gone=%d/%d frame=%u",
+					     window.x, window.y, window.width, window.height,
+					     paper_hits, paper_samples, composite_count);
+					continue;
+				}
+			}
+		}
 		if (mismatched * 100 > exposed * WindowBorderMismatchPercent) {
 			++window.lost_frames;
 			if (window.lost_frames >= WindowLostFrames) {
@@ -12330,19 +13256,57 @@ void window_update(const uint32_t* source, const int source_width,
 		return;
 	}
 	if (vga_write_dirty) {
-		window_extract_write_rects();
+		// 把本批写入并进累积图。整块界面画完后（连续几批没有新字节）再
+		// 一次性切矩形，这样 8 行高的横带也能拼成完整的窗口。
+		bool grew = false;
+		for (size_t i = 0; i < vga_write_accum.size(); ++i) {
+			const auto merged = static_cast<uint8_t>(vga_write_accum[i] |
+			                                         vga_write_planes[i]);
+			if (merged != vga_write_accum[i]) {
+				vga_write_accum[i] = merged;
+				grew               = true;
+			}
+		}
 		vga_write_planes.fill(0);
 		vga_write_dirty = false;
+		++vga_write_accum_batches;
+		if (grew) {
+			vga_write_accum_still = 0;
+		} else {
+			++vga_write_accum_still;
+		}
+		if (vga_write_accum_still >= WindowAccumStillBatches ||
+		    vga_write_accum_batches >= WindowAccumMaxBatches) {
+			window_extract_write_rects(vga_write_accum.data());
+			vga_write_accum.fill(0);
+			vga_write_accum_batches = 0;
+			vga_write_accum_still   = 0;
+		}
 	}
 	for (auto& candidate : window_candidates) {
 		if (!candidate.used) {
 			continue;
 		}
-		if (++candidate.age >= WindowCandidateAge) {
-			window_finalize_candidate(candidate, source, source_width,
-			                          source_height);
-			candidate.used = false;
+		// 矩形本帧长大过：稳定计数已在合并时归零，这里只清标记。
+		if (candidate.resized != 0) {
+			candidate.resized = 0;
+		} else if (candidate.stable_frames < 0xff) {
+			++candidate.stable_frames;
 		}
+		++candidate.age;
+		if (candidate.age < WindowCandidateAge) {
+			continue;
+		}
+		if (candidate.stable_frames < WindowCandidateStableFrames) {
+			// 还在展开 / 收起：先不登记；变了太久就丢掉，别占着候选表。
+			if (candidate.age >= WindowCandidateMaxAge) {
+				candidate.used = false;
+			}
+			continue;
+		}
+		window_finalize_candidate(candidate, source, source_width,
+		                          source_height);
+		candidate.used = false;
 	}
 	// 淡出、淡入期间颜色整体在变，这时核对边框只会误伤记录。
 	if (!screen_fading) {
@@ -12387,21 +13351,29 @@ void window_update(const uint32_t* source, const int source_width,
 	}
 }
 
-// 把所有窗口矩形内的像素恢复成游戏的 4x 原始像素。这一步放在所有 HD 图形
-// （FRAMES、场景图、船图、立绘、面板标签）之后、文字之前，于是：
+// 把所有窗口矩形内的像素恢复成游戏的 4x 原始像素。这一步放在第1层底图与
+// 第2层立绘之后、第3层（计算器）与文字之前，于是层次自下而上覆盖：
 //   - 窗口盖住的 HD 图形被整体撤掉，不会透出来；
-//   - 窗口内后画的文字仍然走正常的高清替换；
+//   - 窗口内后画的文字 / 第3层仍然走正常的高清替换；
 //   - 被新窗口部分遮住时，只有被遮住的那块恢复，露出的部分照常高清。
 //
-// 例外：窗口矩形是"游戏先铺的那块底"，里面常常还画着之后才画上去的立绘 /
-// 建筑内景（窗口其实在它们下面）。这些位置由 hd_art_mask 标出来，跳过恢复，
-// 否则立绘会被窗口矩形整块改回 4x 原始像素。
+// 覆盖是无条件的：只看"游戏这一帧有没有重画这一格"，不看 hd_art_mask。
+// hd_art_mask 是第1层自己画的标记，拿它挡住第2层就等于让低层否决高层，
+// 属性面板的纸面因此透出高清地图（穿透）。
 void window_restore_pixels(const uint32_t* source, const int source_width,
                            const int source_height, uint32_t* destination,
                            const int destination_pitch)
 {
-	const bool protect_hd_art =
-	        source_width == VgaWidth && source_height == VgaHeight;
+	// 窗口是多批写入累积出来的，写追踪会把一块完整面板拆成上下几个候选，
+	// 相邻候选之间常留下一条 16px 的窄缝（面板的标题带 / 数值带在累积图里
+	// 没有足够的字节连成一块）。逐矩形恢复时这条缝不被任何矩形覆盖，
+	// 第1层画在那里的高清底图就漏在面板上，表现就是面板里透出一条横带。
+	// 因此先把所有要恢复的窗口并成一个包围盒，逐像素判定，缝隙也在盒内。
+	int bx0 = VgaWidth;
+	int by0 = VgaHeight;
+	int bx1  = 0;
+	int by1  = 0;
+	bool any = false;
 	for (size_t i = 0; i < window_rect_count; ++i) {
 		const auto& window = window_rects[i];
 		// 比最近一次整屏框体重绘更早批次的写入已经被覆盖，不必恢复；同一批
@@ -12414,24 +13386,61 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 		if (window_occludes_valid && window_occludes[i] == 0) {
 			continue;
 		}
-		const int x0 = std::max(0, window.x);
-		const int y0 = std::max(0, window.y);
-		const int x1 = std::min(source_width, window.x + window.width);
-		const int y1 = std::min(source_height, window.y + window.height);
+		bx0 = std::min(bx0, std::max(0, window.x));
+		by0 = std::min(by0, std::max(0, window.y));
+		bx1 = std::max(bx1, std::min(source_width, window.x + window.width));
+		by1 = std::max(by1, std::min(source_height, window.y + window.height));
+		any = true;
+	}
+	// 面板展开 / 收起途中是一帧画一条横带：写追踪还没攒够批次切出完整窗口，
+	// window_rects 里暂时没有这块（或只有半截）。此时直接用"当前累积写入图"
+	// 的包围盒补上，让面板在动画过程中也被覆盖，而不是等它画完才恢复。
+	if (vga_write_accum_batches > 0) {
+		for (int y = 0; y < WindowWriteRows; ++y) {
+			const auto* row = vga_write_accum.data() + y * WindowWriteColumns;
+			for (int c = 0; c < WindowWriteColumns; ++c) {
+				if (row[c] == 0) {
+					continue;
+				}
+				bx0 = std::min(bx0, c * 8);
+				bx1 = std::max(bx1, c * 8 + 8);
+				by0 = std::min(by0, y);
+				by1 = std::max(by1, y + 1);
+				any = true;
+			}
+		}
+	}
+	if (!any) {
+		return;
+	}
+	{
+		const int x0 = bx0;
+		const int y0 = by0;
+		const int x1 = bx1;
+		const int y1 = by1;
 		for (int y = y0; y < y1; ++y) {
 			const uint32_t* src_row =
 			        source + static_cast<size_t>(y) * source_width;
-			const uint8_t* mask_row =
-			        protect_hd_art
-			                ? hd_art_mask.data() +
-			                          static_cast<size_t>(y) * VgaWidth
-			                : nullptr;
 			for (int dy = 0; dy < HdScale; ++dy) {
 				uint32_t* dst_row = destination +
 				        (static_cast<size_t>(y) * HdScale + dy) *
 				                destination_pitch;
 				for (int x = x0; x < x1; ++x) {
-					if (mask_row != nullptr && mask_row[x] != 0) {
+					// 参考缺失：这一格不在底图快照覆盖范围内，无从判断游戏
+					// 有没有重画，保留第1层已经画好的高清。
+					const auto ref_index = static_cast<size_t>(y) * VgaWidth + x;
+					if (frame_reference_valid[ref_index] == 0) {
+						continue;
+					}
+					// 与参考底图逐像素相同：游戏没在这格重画任何东西，
+					// 高清底图 / 立绘保留。
+					if ((src_row[x] & 0x00ffffffu) ==
+					    (frame_reference_low[ref_index] & 0x00ffffffu)) {
+						continue;
+					}
+					// 底图自己在动（海面波浪、调色板轮转）：第1层已经判定
+					// 这格仍属于底图颜色类，是底图而不是窗口内容，高清保留。
+					if (frame_map_keep[ref_index] != 0) {
 						continue;
 					}
 					const auto color = src_row[x];
@@ -12483,31 +13492,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		}
 	}
 
-	// 建筑内景小画（方案 B）：只在画面确实是那张图时替换成 4 倍平滑版本。
-	if (source_width == VgaWidth && source_height == VgaHeight) {
-		hd_art_mask.fill(0);
-		pointer_overlay_mask.fill(0);
-		// 遮挡判定由本帧绘制重新给出；没给出前按"都遮挡"处理（旧行为）。
-		window_occludes_valid = false;
-		draw_scene_pictures(source, source_width, destination,
-		                    destination_stride);
-	}
-
-	// ---------------------------------------------------------------
-	// 港口地图高清（整张地图重建 + 逐格绘制）暂时停用。
-	//
-	// 这块工作量太大（要按 tile 逐格识别地图、跟踪滚动偏移、测量调色板、
-	// 处理遮挡与桥接），收益却有限，因此先停用；代码与素材全部保留，把下面
-	// 两行取消注释即可完整恢复。停用期间港口界面上的文字、数字、面板标签、
-	// 功能图标（符号路径）与立绘仍然照常高清化。
-	// 详见 docs/notes/koukai2-port-map-hd-shelved.md。
-	// ---------------------------------------------------------------
-	// if (source_width == VgaWidth && source_height == VgaHeight) {
-	// 	update_port_map(source, source_width);
-	// 	draw_port_map(source, source_width, destination,
-	// 	              destination_stride);
-	// }
-
+	// 淡入/淡出检测与窗口识别都必须在本帧任何 HD 图形绘制之前完成：
+	//   - window_update 决定本帧哪些矩形是游戏窗口，draw_frame_picture 直接
+	//     用当前帧的窗口状态建遮挡掩码，不再沿用上一帧（少一轮无效判定）；
+	//   - 计算器 / 是否选择框的占位矩形也在这里登记，底层遇到占位格可以
+	//     整块跳过逐格归属判定。
 	// One brightness sample per cell of a coarse grid, compared with the frame a
 	// whole window of frames older. A fade repaints the entire screen, while a
 	// dialog, a label or the pointer only repaints part of it.
@@ -12551,7 +13540,41 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 	// 同一帧就会被撤掉；窗口的核对也在这一步做。
 	if (source_width == VgaWidth && source_height == VgaHeight) {
 		window_update(source, source_width, source_height);
+		plan_layer_claims(source, source_width);
 	}
+
+	// 建筑内景小画（方案 B）：只在画面确实是那张图时替换成 4 倍平滑版本。
+	if (source_width == VgaWidth && source_height == VgaHeight) {
+		hd_art_mask.fill(0);
+		frame_map_keep.fill(0);
+		frame_reference_valid.fill(0);
+		// 指针掩码不再整屏清零：上一帧登记过的像素逐个还原，成本与箭头
+		// 像素数成正比，而不是 640x400。
+		for (const auto index : pointer_notes) {
+			pointer_overlay_mask[index] = 0;
+		}
+		pointer_notes.clear();
+		frame_used_direct_paste = false;
+		// 遮挡判定由本帧绘制重新给出；没给出前按"都遮挡"处理（旧行为）。
+		window_occludes_valid = false;
+		draw_scene_pictures(source, source_width, destination,
+		                    destination_stride);
+	}
+
+	// ---------------------------------------------------------------
+	// 港口地图高清（整张地图重建 + 逐格绘制）暂时停用。
+	//
+	// 这块工作量太大（要按 tile 逐格识别地图、跟踪滚动偏移、测量调色板、
+	// 处理遮挡与桥接），收益却有限，因此先停用；代码与素材全部保留，把下面
+	// 两行取消注释即可完整恢复。停用期间港口界面上的文字、数字、面板标签、
+	// 功能图标（符号路径）与立绘仍然照常高清化。
+	// 详见 SEA2HD.md 第 11.1 节（原 docs/notes/koukai2-port-map-hd-shelved.md 已并入该文档）。
+	// ---------------------------------------------------------------
+	// if (source_width == VgaWidth && source_height == VgaHeight) {
+	// 	update_port_map(source, source_width);
+	// 	draw_port_map(source, source_width, destination,
+	// 	              destination_stride);
+	// }
 
 	// The six fixed portrait boxes showing their picture together is what
 	// identifies the character selection screen. Only boxes that still hold that
@@ -12836,6 +13859,22 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		            Kao64Height);
 	}
 
+	// 第2层窗口覆盖：所有比窗口低层的 HD（第1层底图、第2层立绘、素材）都已
+	// 画完，这里把窗口真正重画过的格子退回游戏原像素，窗口一定压住低层。
+	if (source_width == VgaWidth && source_height == VgaHeight) {
+		window_restore_pixels(source, source_width, source_height,
+		                      destination, destination_stride);
+	}
+
+	// 第3层：主菜单与计算器。计算器（整块位图窗口）必须画在第2层窗口与
+	// 立绘之后、是否选择框之前，保证"高层次遮挡低层次"。主菜单目前只靠文字
+	// 识别，不做整屏匹配，因此没有独立的第3层绘制内容。
+	if (source_width == VgaWidth && source_height == VgaHeight &&
+	    sea2_scene == Sea2Scene::Port && !scene_gate_detect_phase()) {
+		draw_graph_pictures(source, source_width, destination,
+		                    destination_stride);
+	}
+
 	// Simplified text glyphs are drawn after the portraits so they always win.
 	// A cell that no longer looks like a glyph is simply skipped this frame;
 	// it is never deleted, so the next redraw brings the text back.
@@ -12851,12 +13890,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		uint16_t pointer_x      = 0;
 		uint16_t pointer_y      = 0;
 		const bool have_pointer = MOUSEDOS_GetCursorPosition(pointer_x, pointer_y);
-
-		// 所有 HD 图形（FRAMES、场景图、船图、立绘）都画完了，
-		// 在文字之前把窗口矩形内的像素恢复成游戏的原始像素：窗口盖住的
-		// HD 图形被整体撤掉，窗口内后画的文字仍照常高清。
-		window_restore_pixels(source, source_width, source_height,
-		                      destination, destination_stride);
 
 		// Text is written in whole lines, so the frame is handled in two passes:
 		// first every cell is read on its own, which also records the colours
@@ -13512,6 +14545,35 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 	if (source_width == VgaWidth && source_height == VgaHeight) {
 		draw_yesno_picture(source, source_width, source_height, destination,
 		                   destination_stride);
+	}
+	// 指针层，永远最后画、不受任何遮挡判定影响。位置全部来自 INT 33h 驱动
+	// 状态，不做逐帧图像识别，分两种场景：
+	//   1. 普通场景：驱动确实画了光标，按 16x16 驱动掩码精确登记箭头本体；
+	//   2. 直贴场景（航海）：游戏隐藏了 DOS 光标、自己画箭头，改按驱动位置
+	//      每帧差分出当前箭头的包围框后整框贴回（样式随位置变化也能跟上）。
+	if (source_width == VgaWidth && source_height == VgaHeight) {
+		MouseCursorSprite sprite = {};
+		const bool driver_visible = MOUSEDOS_GetCursorSprite(sprite);
+		const int hx = sprite.xratio > 0 ? sprite.pos_x / sprite.xratio
+		                                : sprite.pos_x;
+		const int hy = sprite.pos_y;
+		if (frame_used_direct_paste && sprite.driver_present) {
+			update_game_pointer(source, source_width, hx, hy);
+		} else if (driver_visible) {
+			for (int row = 0; row < MouseCursorSpriteSize; ++row) {
+				const auto bits = sprite.cursor_mask[static_cast<size_t>(row)];
+				if (bits == 0) {
+					continue;
+				}
+				for (int col = 0; col < MouseCursorSpriteSize; ++col) {
+					const auto bit = static_cast<uint16_t>(0x8000u >> col);
+					if ((bits & bit) == 0) {
+						continue;
+					}
+					note_pointer_pixel(sprite.x + col, sprite.y + row);
+				}
+			}
+		}
 	}
 	// 所有高清层（面板、窗口、文字、数字、立绘……）都画完之后，最后把本轮
 	// 登记的指针像素按 4 倍覆盖上去：指针永远是最高层，不受任何遮挡判定影响。

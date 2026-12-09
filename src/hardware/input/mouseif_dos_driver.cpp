@@ -364,6 +364,60 @@ static std::array<uint16_t, CursorSize> DefaultCursorMask = {
 
 // clang-format on
 
+bool MOUSEDOS_GetCursorSprite(MouseCursorSprite& sprite)
+{
+	if (!state_segment) {
+		sprite.driver_present = false;
+		sprite.visible        = false;
+		return false;
+	}
+	sprite.driver_present = true;
+	MouseDriverState state(*state_segment);
+
+	// Same visibility rules as draw_cursor(): a pointer that is not drawn on
+	// screen must not be reported.
+	sprite.hidden     = state.GetHidden() != 0;
+	sprite.inhibit    = state.IsInhibitDraw();
+	sprite.win386     = state.IsWin386Cursor();
+	sprite.suppressed = cursor_suppressed_until_move;
+
+	INT10_SetCurMode();
+	sprite.text_mode = INT10_IsTextMode(*CurMode);
+
+	int16_t xratio = 640;
+	if (CurMode->swidth > 0) {
+		xratio = static_cast<int16_t>(xratio / CurMode->swidth);
+	}
+	if (xratio == 0) {
+		xratio = 1;
+	}
+	sprite.xratio = xratio;
+
+	sprite.pos_x = get_pos_x();
+	sprite.pos_y = get_pos_y();
+	sprite.hot_x = state.GetHotX();
+	sprite.hot_y = state.GetHotY();
+	sprite.x     = static_cast<int16_t>(sprite.pos_x / xratio - sprite.hot_x);
+	sprite.y     = static_cast<int16_t>(sprite.pos_y - sprite.hot_y);
+
+	const auto is_user_screen_mask = state.IsUserScreenMask();
+	const auto is_user_cursor_mask = state.IsUserCursorMask();
+
+	for (int i = 0; i < MouseCursorSpriteSize; ++i) {
+		const auto idx = static_cast<size_t>(i);
+		sprite.screen_mask[idx] = is_user_screen_mask
+		                                ? state.GetUserDefScreenMask(idx)
+		                                : DefaultScreenMask[idx];
+		sprite.cursor_mask[idx] = is_user_cursor_mask
+		                                ? state.GetUserDefCursorMask(idx)
+		                                : DefaultCursorMask[idx];
+	}
+
+	sprite.visible = !(sprite.hidden || sprite.inhibit || sprite.win386 ||
+	                   sprite.suppressed || sprite.text_mode);
+	return sprite.visible;
+}
+
 // ***************************************************************************
 // Text mode cursor
 // ***************************************************************************
