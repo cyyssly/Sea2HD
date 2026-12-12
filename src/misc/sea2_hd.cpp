@@ -1406,6 +1406,14 @@ int profile_paper_bottom      = ProfileDialogBottom;
 bool profile_paper_rect_valid = false;
 uint32_t profile_paper_frame  = 0;
 
+
+// 本帧纸面的逐格掩码（屏幕坐标，1 = 这一格确实被纸带盖住）。否决底图记账
+// 只用它，不用包围盒：开合动画是一帧画 / 擦一条横带，包围盒会把"底图已经
+// 露出来、却夹在两条纸带之间"的格子也算成纸面，那些底图就被写回 4 倍原
+// 像素——表现为展开时中间一块提前变低清、关闭时迟迟不恢复高清。掩码按行
+// 记录纸带跨过的范围，底图露出来的位置一格都不标。
+std::vector<uint8_t> profile_paper_mask;
+
 // 外扩量：
 //  - 纸面本身（否决"这格还是底图"的记账）只外扩 2 像素，框体描边之外仍是底图；
 //  - 恢复范围要把描边 / 阴影 / 右侧卷轴装饰包进来（实测纸面左 247、外框 240，
@@ -10487,6 +10495,11 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			const auto* lrow =
 			        art.low.data() + static_cast<size_t>(sy) * width;
 			int sx = ProfileDialogLeft;
+			// 本行纸带跨过的范围：整行纸色足够长才算纸面，底图里的同色
+			// 大片（墙、海面）不会因为在框体矩形里就整行标成纸面。
+			int row_cells = 0;
+			int row_x0    = VgaWidth;
+			int row_x1    = 0;
 			while (sx < ProfileDialogRight) {
 				const auto color = prow[sx] & 0x00ffffffu;
 				auto end         = sx + 1;
@@ -10499,12 +10512,31 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 				if (end - sx >= 8 && is_overlay_color(color) &&
 				    color != (lrow[sx] & 0x00ffffffu)) {
 					profile_dialog_paper_cells += (end - sx + 1) / 2;
+					row_cells += (end - sx + 1) / 2;
+					row_x0 = std::min(row_x0, sx);
+					row_x1 = std::max(row_x1, end);
 					paper_x0 = std::min(paper_x0, sx);
 					paper_x1 = std::max(paper_x1, end);
 					paper_y0 = std::min(paper_y0, sy);
 					paper_y1 = std::max(paper_y1, sy + 2);
 				}
 				sx = end;
+			}
+			// 逐格标记这一行（扫描步长 2，两行都要标）。门槛 12 格：
+			// 展开动画里每条纸带都是整行宽，底图里的同色小块远达不到。
+			if (row_cells >= 12 && row_x1 > row_x0 &&
+			    profile_paper_mask.size() ==
+			            static_cast<size_t>(VgaWidth) * VgaHeight) {
+				for (int my = sy; my < sy + 2; ++my) {
+					const int screen_y = my + ContentYOffset;
+					if (screen_y < 0 || screen_y >= VgaHeight) {
+						continue;
+					}
+					auto* mrow = profile_paper_mask.data() +
+					             static_cast<size_t>(screen_y) * VgaWidth;
+					std::fill(mrow + row_x0, mrow + row_x1,
+					          static_cast<uint8_t>(1));
+				}
 			}
 		}
 	}
@@ -10614,15 +10646,14 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	// 漏登记的界面不会在任何场景、任何阶段被底图高清盖住。
 	//
 	const int high_stride = width * HdScale;
-	// 资料框纸面（不外扩描边）：候选矩形不再否决底图记账之后，纸面这一块
-	// 仍然必须否决，否则底图高清会从纸面里透出来。描边之外还是底图，不否决。
-	int profile_x0 = 0;
-	int profile_y0 = 0;
-	int profile_x1 = 0;
-	int profile_y1 = 0;
-	const bool profile_dialog_on_screen = profile_dialog_rect(
-	        profile_x0, profile_y0, profile_x1, profile_y1,
-	        ProfilePaperGuard);
+	// 资料框纸面：候选矩形不再否决底图记账之后，纸面这一块仍然必须否决，
+	// 否则底图高清会从纸面里透出来。否决用本帧的逐格纸面掩码，不用包围盒：
+	// 开合动画是一帧画 / 擦一条横带，包围盒会把夹在两条纸带之间、已经露出
+	// 底图的格子也算成纸面，那一块就会被写回 4 倍原像素。掩码只覆盖本帧真正
+	// 被纸带盖住的格子，纸带一离开，底图记账立刻恢复。
+	const bool have_paper_mask =
+	        profile_paper_mask.size() ==
+	        static_cast<size_t>(VgaWidth) * VgaHeight;
 	for (int y = 0; y < height; ++y) {
 		const auto* crow = art.cell_opaque.data() +
 		                   static_cast<size_t>(y) * width;
@@ -10656,11 +10687,11 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			                       candidate_mask[index] != 0;
 			// 只有"已经登记成窗口"的矩形才禁止记账成底图；候选不算。
 			const bool in_registered_window = window_mask[index] != 0;
+			const int sx = art.x + x;
+			const int sy = art.y + y;
 			if (crow[x] < HdScale * HdScale / 2) {
 				continue;  // 素材本身透明的格子
 			}
-			const int sx = art.x + x;
-			const int sy = art.y + y;
 			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
 			// 直接铺高清底图。这是“减少相互遮挡计算量”的主要收益点。
 			const bool claimed = !claim_mask.empty() && claim_mask[index] != 0;
@@ -10686,9 +10717,10 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					// 逐像素相同的格子本来就由 window_restore 的相等判定保留高清，
 					// 不需要这里再标一次。
 					const bool in_profile_dialog =
-					        profile_dialog_on_screen && sx >= profile_x0 &&
-					        sx < profile_x1 && sy >= profile_y0 &&
-					        sy < profile_y1;
+					        have_paper_mask && sx >= 0 && sx < VgaWidth &&
+					        sy >= 0 && sy < VgaHeight &&
+					        profile_paper_mask[static_cast<size_t>(sy) * VgaWidth +
+					                           sx] != 0;
 					if (map_belongs && !in_registered_window &&
 					    !in_profile_dialog && sx >= 0 &&
 					    sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
@@ -14708,6 +14740,24 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		window_occludes_valid = false;
 		// 资料框纸面也由本帧底图绘制重算；底图没认出来时不能沿用上一帧。
 		profile_dialog_paper_on_screen = false;
+		// 逐格纸面掩码同理：本帧可能根本没调用底图绘制（图没被 mask 住），
+		// 扫描不会执行，沿用上一帧就会让底图记账被继续否决。只清资料框
+		// 那几行，不做整屏填充。
+		if (profile_paper_mask.size() !=
+		    static_cast<size_t>(VgaWidth) * VgaHeight) {
+			profile_paper_mask.assign(
+			        static_cast<size_t>(VgaWidth) * VgaHeight, 0);
+		} else {
+			for (int cy = ProfileDialogTop - ContentYOffset;
+			     cy < ProfileDialogBottom - ContentYOffset; ++cy) {
+				auto* mrow =
+				        profile_paper_mask.data() +
+				        static_cast<size_t>(cy + ContentYOffset) * VgaWidth;
+				std::fill(mrow + ProfileDialogLeft,
+				          mrow + ProfileDialogRight,
+				          static_cast<uint8_t>(0));
+			}
+		}
 		draw_scene_pictures(source, source_width, destination,
 		                    destination_stride);
 	}
