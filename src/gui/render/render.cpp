@@ -409,7 +409,11 @@ void RENDER_EndUpdate([[maybe_unused]] bool abort)
 	}
 
 	if (sea2_hd_output_active) {
-		if (!abort && render.updating_frame) {
+		// 源帧与上一帧完全一致时，SEA2_HD_WantsFrame 会返回 false：跳过本帧
+		// 的整帧合成与纹理上传，画面保持上一次的结果，状态机隔几帧推进一次。
+		if (!abort && render.updating_frame &&
+		    SEA2_HD_WantsFrame(render.scale.cache.data(), render.src.width,
+		                       render.src.height)) {
 			uint32_t* pixel_data = nullptr;
 			int pitch = 0;
 			if (GFX_StartUpdate(pixel_data, pitch)) {
@@ -424,16 +428,6 @@ void RENDER_EndUpdate([[maybe_unused]] bool abort)
 	} else if (is_deinterlacing() && render.updating_frame) {
 		// Only deinterlace the regular output if the frame has changed.
 		deinterlace_rendered_output();
-	}
-
-	// The cache holds the whole source frame in the very pixel format the
-	// composite path receives, so it can be saved as is for inspection.
-	if (!abort && render.src.pixel_format == PixelFormat::BGRX32_ByteArray &&
-	    render.scale.cache_pitch > 0) {
-		SEA2_HD_DumpFrame(render.scale.cache.data(),
-		                  render.scale.cache_pitch,
-		                  static_cast<int>(render.src.width),
-		                  static_cast<int>(render.src.height));
 	}
 
 	GFX_EndUpdate();
@@ -1676,13 +1670,6 @@ static void init_render_settings(SectionProp& section)
 	string_prop = section.AddString("sea2_hd_path", Always, "../assets/hd");
 	string_prop->SetHelp("Directory containing the Uncharted Waters 2 HD assets.");
 
-	int_prop = section.AddInt("sea2_hd_frame_dump", Always, 0);
-	int_prop->SetHelp(
-	        "Save the 640x480 frame buffer as a PNG every N frames while tracing ('0'\n"
-	        "disables the dump). The files are written to 'sea2_frames' in the current\n"
-	        "directory, which makes it possible to see which moment of a trace shows a\n"
-	        "given screen.");
-
 	auto scene_gate_prop = section.AddBool("sea2_hd_scene_gate", Always, false);
 	scene_gate_prop->SetHelp(
 	        "Only run the HD pipelines that the current scene needs ('false' by\n"
@@ -2888,7 +2875,6 @@ void RENDER_Init()
 
 	SEA2_HD_SetMode(section->GetStringLowCase("sea2_hd"),
 	                section->GetString("sea2_hd_path"));
-	SEA2_HD_SetFrameDump(section->GetInt("sea2_hd_frame_dump"));
 	SEA2_HD_SetSceneGate(section->GetBool("sea2_hd_scene_gate"));
 	SEA2_HD_SetAutoEnter(section->GetBool("sea2_auto_enter"));
 
@@ -2932,9 +2918,6 @@ static void notify_render_setting_updated(SectionProp& section,
 	if (prop_name == "sea2_hd" || prop_name == "sea2_hd_path") {
 		SEA2_HD_SetMode(section.GetStringLowCase("sea2_hd"),
 		                section.GetString("sea2_hd_path"));
-
-	} else if (prop_name == "sea2_hd_frame_dump") {
-		SEA2_HD_SetFrameDump(section.GetInt("sea2_hd_frame_dump"));
 
 	} else if (prop_name == "sea2_hd_scene_gate") {
 		SEA2_HD_SetSceneGate(section.GetBool("sea2_hd_scene_gate"));

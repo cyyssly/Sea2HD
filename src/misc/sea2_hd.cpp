@@ -50,6 +50,68 @@ std::FILE* sea2_trace_fopen(const char* name, const char* mode)
 	return std::fopen(path.string().c_str(), mode);
 }
 
+// ---------------------------------------------------------------------------
+// 窗口识别插桩（默认关闭）
+// 只在环境变量 SEA2HD_TRACE=1 时启用；关闭时每个事件点只做一次 bool 判断。
+// 事件按"每个候选 / 窗口一次状态变化"记录，不做逐像素扫描，不会像早期的
+// 全网格探针那样拖慢帧率。日志写到 tools/traces/window_events.txt。
+// ---------------------------------------------------------------------------
+unsigned long long sea2_hd_frame_index = 0;
+
+void sea2_trace_event(const char* fmt, ...)
+{
+	static int enabled     = -1;
+	static std::FILE* file = nullptr;
+	if (enabled < 0) {
+		const char* env = std::getenv("SEA2HD_TRACE");
+		enabled = (env != nullptr && *env != '\0' && *env != '0') ? 1 : 0;
+		// 从快捷方式启动时环境变量常常带不进来。在 exe 同目录放一个空文件
+		// sea2_trace_on 同样可以打开插桩。
+		if (enabled == 0) {
+			char* base = SDL_GetBasePath();
+			if (base != nullptr) {
+				std::error_code ec;
+				if (std::filesystem::exists(
+				            std::string(base) + "sea2_trace_on", ec)) {
+					enabled = 1;
+				}
+				SDL_free(base);
+			}
+		}
+	}
+	if (enabled == 0) {
+		return;
+	}
+	if (file == nullptr) {
+		// 固定写到 exe 同目录，避免因为工作目录不同而找不到日志。
+		char* base = SDL_GetBasePath();
+		if (base != nullptr) {
+			const std::string path = std::string(base) + "sea2_window_events.txt";
+			file = std::fopen(path.c_str(), "w");
+			SDL_free(base);
+		}
+		if (file == nullptr) {
+			file = sea2_trace_fopen("window_events.txt", "w");
+		}
+		if (file == nullptr) {
+			enabled = 0;
+			return;
+		}
+	}
+	std::fprintf(file, "[F%llu] ", sea2_hd_frame_index);
+	va_list args;
+	va_start(args, fmt);
+	std::vfprintf(file, fmt, args);
+	va_end(args);
+	std::fputc('\n', file);
+	std::fflush(file);
+}
+
+// ============================================================================
+// 模块 1 · 入口、钩子与场景门控
+// 游戏入口签名匹配、场景探测门控、资源路径解析、立绘框位置定义。
+// ============================================================================
+#pragma region Module 1 - Entry, hooks, scene gating
 namespace {
 
 constexpr uint16_t Kao64Entry = 0x7cdd;
@@ -209,6 +271,11 @@ struct DrawCommand {
 	bool reported       = false;
 	bool matched_last   = true;
 	bool masked_last    = false;
+	// Set by the composite loop on the frames this command's portrait is
+	// really painted. window_restore_pixels() must not keep a portrait (or the
+	// HD background behind it) on frames where the portrait layer skipped the
+	// box, or a window drawn over it would be pierced.
+	bool painted_last   = false;
 	uint8_t stable      = 0;
 	uint8_t updates     = 0;
 	uint16_t unsettled  = 0;
@@ -700,9 +767,6 @@ struct AsciiCell {
 	// 也可以直接换高清，不必等画面稳定。按帧递减，避免一次被压住就再没有
 	// 机会。
 	uint8_t fresh = 0;
-	// 诊断：上一次打印的判定结果，只在变化时写日志，避免每帧刷屏。数字掉
-	// 高清的问题定位完之后删掉。
-	uint8_t log_reason = 0;
 };
 
 std::deque<TextCell> text_cells = {};
@@ -751,8 +815,6 @@ std::array<CoverRect, MaxCoverRects> cover_rects = {};
 size_t cover_rect_count = 0;
 uint32_t blit_order     = 0;
 
-// 诊断文件定义在下面，这里先声明，供登记矩形时的临时记录使用。
-void diag(const char* format, ...);
 // GRAPH 管线（计算器这类整块位图窗口）在场景资源重载时要一起清掉。
 void reset_graph_arts();
 // YESNO 管线（是/否选择框）同样在资源重载时清掉。
@@ -1013,6 +1075,10 @@ bool hd_enabled = false;
 bool trace_enabled = false;
 bool frame_dirty = true;
 
+// 源帧未变时，至少每隔这么多帧才重新合成一次（见 SEA2_HD_WantsFrame）。
+// 静态画面下把整帧合成与纹理上传压到原来的四分之一，状态机仍照常推进。
+constexpr int StaticFrameInterval = 4;
+
 uint16_t main_pspseg = 0;
 int trace_event_count = 0;
 
@@ -1195,10 +1261,6 @@ constexpr int PortMapKeepCells = (PortMapCellCount * 90) / 100;
 // such cells cannot be located and is left alone.
 constexpr size_t PortMapAnchorMax = 64;
 
-// Reconnaissance: how many frames of a window the map only partly describes are
-// written out, together with the colours that actually differ.
-constexpr int PortMapDiagCount = 8;
-
 // A cell that is only partly the map (the character stands in it) is still
 // drawn pixel by pixel, but a cell that mostly shows something else (a dialog,
 // a label) is left alone entirely so no map pixel leaks into it.
@@ -1286,10 +1348,6 @@ bool port_map_visible         = false;
 int port_map_offset_x         = 0;
 int port_map_offset_y         = 0;
 uint32_t port_map_retry       = 0;
-int port_map_diags            = 0;
-int port_map_loss_logs         = 0;
-int port_map_loss_dumps        = 0;
-int port_map_miss_logs         = 0;
 // One byte per pixel of the window: set when the game painted a panel there,
 // both across and down; see port_panel_mask().
 std::array<uint8_t, PortMapWindowSize * PortMapWindowSize> port_map_panel = {};
@@ -1302,12 +1360,6 @@ bool port_map_drew_last = false;
 // an exact one, and the artwork follows that brightness instead of stepping
 // aside for the game's own pixels.
 std::array<float, 3> port_map_fade = {1.0f, 1.0f, 1.0f};
-int port_map_rel_logs            = 0;
-int port_map_fade_logs           = 0;
-// Reconnaissance for walking: every change between the artwork and the game's
-// own pixels is logged, because such a change is exactly what a flash looks like.
-int port_map_state_logs  = 0;
-int port_map_last_state  = -1;
 // Set when the window was located by the equality pattern of its cells because
 // its palette is not one of the stored ones. The map is then drawn through the
 // palette read off the frame itself: every colour of the map has exactly one
@@ -1317,10 +1369,6 @@ bool port_map_measured = false;
 std::vector<std::pair<uint32_t, uint32_t>> port_map_palette_pairs = {};
 
 
-// Temporary diagnostic sink: the game is launched without a console, so the
-// decisions about each portrait box are written next to the working directory.
-std::FILE* diag_file = nullptr;
-int diag_lines       = 0;
 uint32_t composite_count = 0;
 // 距离上一次整屏黑过了多少帧。面板扫描与"这一格是不是刚 blit 上来"共用。
 uint32_t frames_since_black = 0;
@@ -1333,32 +1381,79 @@ bool panel_scan_pending = false;
 uint64_t panel_scan_hash = 0;
 int panel_scan_count     = 0;
 
-void diag(const char* format, ...)
+// 新游戏角色资料框：游戏把选中角色的立绘画在 (256,48)，资料框固定在下面这块
+// 矩形里。框体用横向带状擦除动画开合，窗口跟踪经常登记不全（外框还会被六固定
+// 头像的装饰框切开），所以在这张立绘还活着时，直接把这块矩形当作盖在底图上的
+// 窗口，底图与六固定头像的装饰外框都不能再铺到这里。
+constexpr int ProfileDialogLeft   = 240;
+constexpr int ProfileDialogTop    = 72;
+constexpr int ProfileDialogRight  = 608;
+constexpr int ProfileDialogBottom = 312;
+constexpr uint16_t ProfileDialogPortraitX = 256;
+constexpr uint16_t ProfileDialogPortraitY = 48;
+// 资料框的立绘最近一次真正被画上去的帧。
+uint32_t profile_dialog_paint_frame = 0;
+
+// 资料框当前这一帧占住的纸面范围（屏幕坐标）。常量描述的是框体最大矩形，
+// 开合动画期间纸面还没铺满它：这时候把整个矩形都纳入恢复，还没被纸面盖住
+// 的底图会被提前退回 4 倍原始像素（实测展开过程中左边一大片地图先变低清）。
+// 纸面范围由 draw_frame_picture 里的纸面扫描逐帧给出，只在确认"纸面确实在
+// 屏上"（或刚消失几帧）时采信。
+int profile_paper_left        = ProfileDialogLeft;
+int profile_paper_top         = ProfileDialogTop;
+int profile_paper_right       = ProfileDialogRight;
+int profile_paper_bottom      = ProfileDialogBottom;
+bool profile_paper_rect_valid = false;
+uint32_t profile_paper_frame  = 0;
+
+// 外扩量：
+//  - 纸面本身（否决"这格还是底图"的记账）只外扩 2 像素，框体描边之外仍是底图；
+//  - 恢复范围要把描边 / 阴影 / 右侧卷轴装饰包进来（实测纸面左 247、外框 240，
+//    右缘装饰到 615），否则边缘会被底图高清盖住或者反过来漏掉；
+//  - 取消装饰外框保护的范围再大一点，保证恢复范围整个落在里面——边界那一圈
+//    才不会一条忽明忽暗的竖条。
+// 三者都夹在资料框常量附近，检歪了也不会扩成一大片。
+constexpr int ProfilePaperGuard       = 2;
+constexpr int ProfileDialogSkipGuard  = 18;
+constexpr int ProfileDialogRestoreGuard = 16;
+
+// 资料框纸面矩形，guard 为外扩量；纸面不在屏上时返回 false。
+bool profile_dialog_rect(int& x0, int& y0, int& x1, int& y1, const int guard)
 {
-	// 临时诊断：游戏以无控制台方式启动，所以把每一格的判断写在运行目录下。
-	constexpr int MaxDiagLines = 200000;
-	if (diag_lines >= MaxDiagLines) {
-		return;
+	if (!profile_paper_rect_valid) {
+		return false;
 	}
-	if (!diag_file) {
-		diag_file = std::fopen("sea2-hd-diag.log", "w");
-		if (!diag_file) {
-			return;
-		}
+	x0 = std::max(profile_paper_left - guard, ProfileDialogLeft - 12);
+	y0 = std::max(profile_paper_top - guard, ProfileDialogTop - 12);
+	x1 = std::min(profile_paper_right + guard, ProfileDialogRight + 16);
+	y1 = std::min(profile_paper_bottom + guard, ProfileDialogBottom + 12);
+	return true;
+}
+
+bool profile_dialog_open()
+{
+	return profile_dialog_paint_frame != 0 &&
+	       composite_count - profile_dialog_paint_frame <= 12;
+}
+
+bool inside_profile_dialog(const int sx, const int sy)
+{
+	int x0 = 0;
+	int y0 = 0;
+	int x1 = 0;
+	int y1 = 0;
+	if (!profile_dialog_rect(x0, y0, x1, y1, ProfileDialogSkipGuard)) {
+		return false;
 	}
-	va_list args;
-	va_start(args, format);
-	// 加壁钟时间：合成帧数只在画面有变化时才增长，静态画面停留多久都不会
-	// 增加，所以必须用真实时间才能对人眼观察到的现象。
-	static const auto diag_epoch = std::chrono::steady_clock::now();
-	const auto elapsed = std::chrono::duration<double>(
-	        std::chrono::steady_clock::now() - diag_epoch).count();
-	std::fprintf(diag_file, "[%7.3f] ", elapsed);
-	std::vfprintf(diag_file, format, args);
-	va_end(args);
-	std::fputc('\n', diag_file);
-	++diag_lines;
-	std::fflush(diag_file);
+	return sx >= x0 && sx < x1 && sy >= y0 && sy < y1;
+}
+
+// 资料框最大矩形：否决写追踪候选窗口时用。开合动画的每个中间态都在这个范围
+// 里，不能靠"当前纸面"判断。
+bool inside_profile_outer_rect(const int sx, const int sy)
+{
+	return sx >= ProfileDialogLeft && sx < ProfileDialogRight &&
+	       sy >= ProfileDialogTop && sy < ProfileDialogBottom;
 }
 
 // How many frames in a row the six portrait boxes stopped carrying a picture as
@@ -1389,9 +1484,14 @@ void drop_scene_commands()
 	portrait_scene_active    = false;
 	scene_cursor_suppressed  = false;
 	scene_lost_frames        = 0;
-	diag("SCENEDROP removed=%u frame=%u",
-	     static_cast<unsigned>(before - draw_commands.size()),
-	     composite_count);
+	// 离开选人界面后资料框矩形不再有意义，回退到常量，免得拿到下一屏去用。
+	profile_paper_rect_valid   = false;
+	profile_paper_frame        = 0;
+	profile_paper_left         = ProfileDialogLeft;
+	profile_paper_top          = ProfileDialogTop;
+	profile_paper_right        = ProfileDialogRight;
+	profile_paper_bottom       = ProfileDialogBottom;
+	profile_dialog_paint_frame = 0;
 }
 
 // One-off reconnaissance: aggregate executed string instructions by
@@ -1663,17 +1763,9 @@ void reset_assets()
 	port_map_selected = -1;
 	port_map_visible = false;
 	port_map_fade = {1.0f, 1.0f, 1.0f};
-	port_map_rel_logs = 0;
-	port_map_fade_logs = 0;
-	port_map_state_logs = 0;
-	port_map_last_state = -1;
 	port_map_measured = false;
 	port_map_palette_pairs.clear();
 	port_map_retry = 0;
-	port_map_diags = 0;
-	port_map_loss_logs = 0;
-	port_map_loss_dumps = 0;
-	port_map_miss_logs = 0;
 	port_map_panel_ready = false;
 	port_map_drew_last = false;
 	reset_graph_arts();
@@ -1703,7 +1795,6 @@ const Asset* get_kao64_asset(const uint16_t entry)
 
 	auto* loaded = IMG_Load(path_string.c_str());
 	if (!loaded) {
-		diag("ASSETMISS entry=%u path=%s", entry, path_string.c_str());
 		LOG_WARNING("SEA2HD: Cannot load KAO entry %u: %s", entry, IMG_GetError());
 		return nullptr;
 	}
@@ -1719,7 +1810,6 @@ const Asset* get_kao64_asset(const uint16_t entry)
 
 	if (converted->w != Kao64Width * HdScale ||
 	    converted->h != Kao64Height * HdScale) {
-		diag("ASSETDIM entry=%u w=%d h=%d", entry, converted->w, converted->h);
 		LOG_WARNING("SEA2HD: KAO entry %u has invalid dimensions %dx%d",
 		            entry,
 		            converted->w,
@@ -1803,7 +1893,6 @@ void record_kao64_command()
 	// fits in its 640x400 content area. AX is a VGA byte-x coordinate.
 	if (reg_bx >= assets.size() || reg_ax > VgaWidth / 8 - Kao64Width / 8 ||
 	    reg_dx > VgaHeight - ContentYOffset - Kao64Height) {
-		diag("REJECT entry=%u ax=%u dx=%u", reg_bx, reg_ax, reg_dx);
 		return;
 	}
 
@@ -1822,11 +1911,26 @@ void record_kao64_command()
 		// hand the box's current contents another chance to become the
 		// reference, including the frame that erases the window.
 		if (it->entry == command.entry) {
+			// 对话框里的立绘会被游戏重画（资料框展开 / 收起、提示行出现），
+			// 旧参考可能来自开合动画的中间帧，之后永久匹配失败，头像就停在
+			// 低清。游戏刚在同一位置重画了这张图，从这一帧重新校验是安全的；
+			// 六固定选框由场景规则单独跟踪，不能在这里重置。
+			if (!is_scene_portrait_box(*it)) {
+				it->locked       = false;
+				it->reported     = false;
+				it->matched_last = false;
+				it->masked_last  = false;
+				it->painted_last = false;
+				it->stable       = 0;
+				it->updates      = 0;
+				it->relocks      = 0;
+				it->pixels_valid = false;
+				it->overlay_like = false;
+				it->covered.fill(0);
+			}
 			frame_dirty = true;
 			return;
 		}
-		diag("SWAP x=%u y=%u old=%u new=%u", command.x, command.y, it->entry,
-		     command.entry);
 		it = draw_commands.erase(it);
 	}
 	if (draw_commands.size() == MaxDrawCommands) {
@@ -1849,16 +1953,9 @@ void record_kao64_command()
 		if (scene_boxes >= KaoSceneMinIntactBoxes) {
 			scene_cursor_suppressed = true;
 			MOUSEDOS_SuppressCursorUntilMove();
-			diag("HIDE pointerscene boxes=%d frame=%u", scene_boxes,
-			     composite_count);
 		}
 	}
 
-	diag("ADD entry=%u x=%u y=%u count=%zu",
-	     draw_commands.back().entry,
-	     draw_commands.back().x,
-	     draw_commands.back().y,
-	     draw_commands.size());
 	frame_dirty = true;
 }
 
@@ -1898,6 +1995,13 @@ RelationChange compare_relation_bits(
 	return change;
 }
 
+#pragma endregion
+
+// ============================================================================
+// 模块 2 · 立绘与面板像素比对
+// 参考图拟合、外来像素标记、邻域关系签名、立绘框与面板像素判定。
+// ============================================================================
+#pragma region Module 2 - Portraits and panel pixels
 uint32_t channel_sum(const uint32_t pixel)
 {
 	return ((pixel >> 16) & 0xff) + ((pixel >> 8) & 0xff) + (pixel & 0xff);
@@ -2576,13 +2680,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 			    count_relation_structure(current) >= KaoMinRelationStructure) {
 				command.locked = true;
 				capture_box_pixels(region, source_width, command);
-				diag("LOCK entry=%u x=%u y=%u structure=%d unsettled=%u frame=%u",
-				     command.entry,
-				     command.x,
-				     command.y,
-				     count_relation_structure(current),
-				     command.unsettled,
-				     composite_count);
 				return true;
 			}
 		} else {
@@ -2603,12 +2700,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		if (!screen_fading && structure >= KaoDialogPreviewMinStructure) {
 			command.covered.fill(0);
 			command.matched_last = true;
-			diag("PREVIEW entry=%u x=%u y=%u structure=%d frame=%u",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     structure,
-			     composite_count);
 			return true;
 		}
 
@@ -2619,11 +2710,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		// Never repeats itself: fall back to drawing it unconditionally.
 		if (!command.reported) {
 			command.reported = true;
-			diag("GIVEUP entry=%u x=%u y=%u structure=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     count_relation_structure(current));
 		}
 		return true;
 	}
@@ -2655,14 +2741,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		command.covered.fill(0);
 		foreign_pixels  = 0;
 		matching_pixels = Kao64Width * Kao64Height;
-		diag("REFRESH entry=%u x=%u y=%u frame=%u diff=%d structure=%d ref=%d",
-		     command.entry,
-		     command.x,
-		     command.y,
-		     composite_count,
-		     change.total(),
-		     current_structure,
-		     reference_structure);
 	}
 
 	const int min_matching = command.overlay_like ? KaoMinOverlayMatchingPixels
@@ -2717,15 +2795,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 				// already proved the picture is intact, draw all of it.
 				command.covered.fill(0);
 			}
-			diag("HEAL entry=%u x=%u y=%u frame=%u structure=%d was=%d eq2ne=%d ne2eq=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     composite_count,
-			     current_structure,
-			     reference_structure,
-			     change.equal_to_different,
-			     change.different_to_equal);
 			return true;
 		}
 		// The picture is no longer there. Flat areas of another screen, a dimmed
@@ -2738,18 +2807,6 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		    matching_pixels < min_matching) {
 			if (command.matched_last) {
 				command.matched_last = false;
-				diag("MISS entry=%u x=%u y=%u frame=%u diff=%d eq2ne=%d ne2eq=%d structure=%d ref=%d matching=%d tolerance=%d",
-				     command.entry,
-				     command.x,
-				     command.y,
-				     composite_count,
-				     change.total(),
-				     change.equal_to_different,
-				     change.different_to_equal,
-				     current_structure,
-				     reference_structure,
-				     matching_pixels,
-				     KaoRelationTolerance);
 			}
 			return false;
 		}
@@ -2770,28 +2827,12 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 			command.pixels_valid = false;
 			command.covered.fill(0);
 			command.reference = current;
-			diag("RELOCK entry=%u x=%u y=%u frame=%u diff=%d matching=%d foreign=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     composite_count,
-			     change.total(),
-			     matching_pixels,
-			     foreign_pixels);
 			return false;
 		}
 		// The pattern still looks like the picture, yet most of it is gone: the
 		// box cannot be trusted, and drawing would leave artwork behind.
 		if (command.matched_last) {
 			command.matched_last = false;
-			diag("MISS entry=%u x=%u y=%u frame=%u diff=%d matching=%d foreign=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     composite_count,
-			     change.total(),
-			     matching_pixels,
-			     foreign_pixels);
 		}
 		return false;
 	}
@@ -2806,33 +2847,13 @@ bool dialog_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 	if (foreign_pixels == 0) {
 		if (command.masked_last) {
 			command.masked_last = false;
-			diag("UNMASKED entry=%u x=%u y=%u frame=%u diff=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     composite_count,
-			     change.total());
 		}
 	} else if (!command.masked_last) {
 		command.masked_last = true;
-		diag("MASKED entry=%u x=%u y=%u frame=%u foreign=%d diff=%d",
-		     command.entry,
-		     command.x,
-		     command.y,
-		     composite_count,
-		     foreign_pixels,
-		     change.total());
 	}
 
 	if (!command.matched_last) {
 		command.matched_last = true;
-		diag("MATCH entry=%u x=%u y=%u frame=%u diff=%d foreign=%d",
-		     command.entry,
-		     command.x,
-		     command.y,
-		     composite_count,
-		     change.total(),
-		     foreign_pixels);
 	}
 	return true;
 }
@@ -2869,13 +2890,6 @@ bool scene_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 			    count_relation_structure(current) >= KaoMinRelationStructure) {
 				command.locked = true;
 				capture_box_pixels(region, source_width, command);
-				diag("SCENE LOCK entry=%u x=%u y=%u structure=%d unsettled=%u frame=%u",
-				     command.entry,
-				     command.x,
-				     command.y,
-				     count_relation_structure(current),
-				     command.unsettled,
-				     composite_count);
 				return true;
 			}
 		} else {
@@ -2892,11 +2906,6 @@ bool scene_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		// Never repeats itself: fall back to drawing it unconditionally.
 		if (!command.reported) {
 			command.reported = true;
-			diag("SCENE GIVEUP entry=%u x=%u y=%u structure=%d",
-			     command.entry,
-			     command.x,
-			     command.y,
-			     count_relation_structure(current));
 		}
 		return true;
 	}
@@ -2934,10 +2943,6 @@ bool scene_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 		capture_box_pixels(region, source_width, command);
 		command.covered.fill(0);
 		if (composite_count % 60 == 0) {
-			diag("SCENE HEAL entry=%u x=%u y=%u frame=%u structure=%d was=%d ne2eq=%d",
-			     command.entry, command.x, command.y, composite_count,
-			     current_structure, reference_structure,
-			     change.different_to_equal);
 		}
 		command.matched_last = true;
 		return true;
@@ -2971,14 +2976,6 @@ bool scene_box_shows_portrait(DrawCommand& command, const uint32_t* source,
 	}
 
 	if (composite_count % 120 == 0) {
-		diag("SCENE entry=%u x=%u y=%u frame=%u covered=%d diff=%d lost=%d gained=%d overlay=%d fading=%d gain=%.2f/%.2f/%.2f off=%.0f/%.0f/%.0f",
-		     command.entry, command.x, command.y, composite_count,
-		     covered_pixels, change.total(), change.equal_to_different,
-		     change.different_to_equal, command.overlay_like ? 1 : 0,
-		     screen_fading ? 1 : 0, command.fade_gain[0],
-		     command.fade_gain[1], command.fade_gain[2],
-		     command.fade_offset[0], command.fade_offset[1],
-		     command.fade_offset[2]);
 	}
 	command.matched_last = true;
 	return true;
@@ -3192,6 +3189,13 @@ void build_font2_tiles()
 	}
 }
 
+#pragma endregion
+
+// ============================================================================
+// 模块 3 · 字形与文字识别管线
+// 字形图集索引、文字/数字格识别、被遮挡重识别、逐格绘制与指针守卫。
+// ============================================================================
+#pragma region Module 3 - Glyphs and text pipeline
 const GlyphAtlas* get_glyph_atlas()
 {
 	if (glyph_atlas.state == AssetState::Loaded) {
@@ -4335,11 +4339,6 @@ bool draw_text_cell(const uint16_t record, const uint16_t x, const uint16_t y,
 		static int draw_fail_logged = 0;
 		const bool is_symbol = record < sea2_glyph_map::FirstRecord;
 		if (is_symbol && draw_fail_logged < 200) {
-			diag("SYMDRAWFAIL record=%u tile=%d avail=%d",
-			     static_cast<unsigned>(record), index,
-			     index >= 0 && static_cast<size_t>(index) < atlas->available.size()
-			             ? atlas->available[index]
-			             : 0);
 			++draw_fail_logged;
 		}
 		return false;
@@ -5281,6 +5280,9 @@ constexpr int WindowCandidateAge          = 4;
 constexpr uint32_t WindowCandidateStableFrames = 2;
 // 一直在变（动画）的候选超过这个年龄就丢掉，不登记，免得占着候选表。
 constexpr int WindowCandidateMaxAge       = 16;
+// 验收失败后允许用后续帧重试的次数。淡入、逐带上色期间画面一直在变，
+// 一次验收失败就丢弃候选会让整块菜单永久漏识别；给几帧容错即可补上。
+constexpr int WindowCandidateRetryLimit   = 3;
 // 遮挡判定按这么高的行带做：面板展开 / 收起时只停真正被盖住的那几带。
 constexpr int WindowBandHeight            = 16;
 constexpr int WindowMaxScreenPercent      = 60;
@@ -5294,6 +5296,41 @@ constexpr int WindowRectOccludePercent    = 12;
 constexpr size_t MaxWindows          = 16;
 constexpr size_t MaxWindowCandidates = 8;
 
+// ---- 块级掩码判据（合并 / 形状匹配共用） ----
+// 合并：两个候选真实覆盖的格子 IoU 低于这个值，且尺寸悬殊，就不是同一扇窗。
+constexpr int WindowMergeIouMinPercent     = 20;
+// 形状匹配：块内这么多比例的采样点关系位与底图一致，这块算"还是底图"。
+constexpr int WindowShapeBlockMatchPercent = 80;
+// 候选覆盖的块里"仍然像底图"的块占比达到这个值，整个候选判定为底图。
+constexpr int WindowShapeIouMinPercent     = 85;
+
+// ---- 块级帧差与样式块表共用的 8×8 分块 ----
+// 写追踪只挂在 VGA planar 写入这一个漏斗上，链式写入 / DMA / 模式切换的
+// 绘制它收不到。帧差与写追踪互为补充；样式扫描也复用同一套分块，把
+// "纸面"从固定米黄 RGB 抽象成"块内足够均匀的任意颜色"。
+constexpr int FrameDiffBlock = 8;
+constexpr int FrameDiffCols  = VgaWidth / FrameDiffBlock;   // 80
+constexpr int FrameDiffRows  = VgaHeight / FrameDiffBlock;  // 60
+constexpr int FrameDiffLen   = FrameDiffCols * FrameDiffRows;
+// 8x8 = 64 像素里超过四分之一变化，才算这个块变了。
+constexpr int FrameDiffBlockPixelDelta = 16;
+// 整屏变化（换场景 / 淡入淡出 / 大幅动画）超过这个比例就不当窗口来源。
+// 窗口出现是"局部重绘"，动画场景的变化范围通常大得多；阈值收得太宽会
+// 让新游戏这类持续动画画面每隔几帧冒出一批假候选，表现为画面反复闪烁。
+constexpr int FrameDiffMaxPercent      = 12;
+// 单个帧差候选的矩形也不能太大：覆盖小半个屏幕的"变化区"是动画，不是窗口。
+constexpr int FrameDiffMaxRectPercent  = 20;
+
+std::array<uint32_t, VgaWidth * VgaHeight> window_prev_frame = {};
+bool window_prev_frame_valid = false;
+
+// 样式扫描用的块主色表（每帧由 detect_dialogs_by_style 重新计算）。
+struct StyleBlockInfo {
+	uint32_t color = 0;
+	uint8_t ratio  = 0;   // 主色在块内的占比（0..100）
+};
+std::array<StyleBlockInfo, FrameDiffLen> style_blocks = {};
+
 bool sea2_hd_vga_write_trace = false;
 
 std::array<uint8_t, WindowWriteBytes> vga_write_planes = {};
@@ -5306,7 +5343,7 @@ std::array<uint8_t, WindowWriteBytes> vga_write_accum = {};
 uint32_t vga_write_accum_batches = 0;
 uint32_t vga_write_accum_still   = 0;
 constexpr uint32_t WindowAccumStillBatches = 4;
-constexpr uint32_t WindowAccumMaxBatches   = 64;
+constexpr uint32_t WindowAccumMaxBatches   = 16;
 // 这一批写入发生时的 blit_order。窗口登记时用它当 order，才能和数字格自己
 // 记录的 order 比较先后：窗口 order 更大 = 窗口画在数字之上。
 uint32_t vga_write_order = 0;
@@ -5357,6 +5394,100 @@ bool frame_base_known = false;
 // 自己重画的一块）。window_restore_pixels 据此决定要不要恢复成 4 倍原始像素。
 std::array<uint8_t, MaxWindows> window_occludes = {};
 bool window_occludes_valid = false;
+// 本帧在资料框矩形里识别到的成片纸面（每帧由 draw_frame_picture 重算）。
+// 资料框开合是带状擦除动画，立绘不一定每帧都被重画；只要纸面还在屏上，
+// 框体就仍然盖着下面的头像装饰外框，不能按底图铺高清。
+bool profile_dialog_paper_on_screen = false;
+
+// ---- 窗口候选的块级掩码 ----
+// 候选不只是一个 AABB：帧差 / 写追踪真正覆盖的是若干 8x8 格子，L 形、
+// 分叉的候选在包围盒里留下大片空洞。合并与形状匹配都在掩码上算 IoU，
+// 避免"包围盒相交"被当成"真的重叠"。75 个 word，候选表 8 个。
+constexpr int WindowMaskWords = (FrameDiffLen + 63) / 64;
+struct WindowBlockMask {
+	std::array<uint64_t, WindowMaskWords> words = {};
+
+	bool test(const int index) const
+	{
+		return (words[index >> 6] >> (index & 63)) & 1ull;
+	}
+	void set(const int index)
+	{
+		words[index >> 6] |= 1ull << (index & 63);
+	}
+	void merge(const WindowBlockMask& other)
+	{
+		for (int i = 0; i < WindowMaskWords; ++i) {
+			words[i] |= other.words[i];
+		}
+	}
+	int count() const
+	{
+		int total = 0;
+		for (int i = 0; i < WindowMaskWords; ++i) {
+			auto word = words[i];
+			while (word != 0) {
+				word &= word - 1;
+				++total;
+			}
+		}
+		return total;
+	}
+};
+
+// 矩形 -> 掩码：写追踪 / 样式扫描只知道矩形，按格子填满即可。
+inline void window_mask_fill_rect(WindowBlockMask& mask, const int x0,
+                                  const int y0, const int x1, const int y1)
+{
+	const int bx0 = std::clamp(x0 / FrameDiffBlock, 0, FrameDiffCols - 1);
+	const int bx1 = std::clamp(x1 / FrameDiffBlock, 0, FrameDiffCols - 1);
+	const int by0 = std::clamp(y0 / FrameDiffBlock, 0, FrameDiffRows - 1);
+	const int by1 = std::clamp(y1 / FrameDiffBlock, 0, FrameDiffRows - 1);
+	for (int by = by0; by <= by1; ++by) {
+		for (int bx = bx0; bx <= bx1; ++bx) {
+			mask.set(by * FrameDiffCols + bx);
+		}
+	}
+}
+
+// 掩码落在矩形内的实块数：确认包围盒交集里两边都有实块。
+inline int window_mask_count_in_rect(const WindowBlockMask& mask, const int x0,
+                                     const int y0, const int x1, const int y1)
+{
+	const int bx0 = std::clamp(x0 / FrameDiffBlock, 0, FrameDiffCols - 1);
+	const int bx1 = std::clamp(x1 / FrameDiffBlock, 0, FrameDiffCols - 1);
+	const int by0 = std::clamp(y0 / FrameDiffBlock, 0, FrameDiffRows - 1);
+	const int by1 = std::clamp(y1 / FrameDiffBlock, 0, FrameDiffRows - 1);
+	int total     = 0;
+	for (int by = by0; by <= by1; ++by) {
+		for (int bx = bx0; bx <= bx1; ++bx) {
+			if (mask.test(by * FrameDiffCols + bx)) {
+				++total;
+			}
+		}
+	}
+	return total;
+}
+
+// 两个掩码的交集 / 并集格数。
+inline void window_mask_overlap(const WindowBlockMask& a,
+                                const WindowBlockMask& b, int& inter, int& uni)
+{
+	inter = 0;
+	uni   = 0;
+	for (int i = 0; i < WindowMaskWords; ++i) {
+		auto both   = a.words[i] & b.words[i];
+		auto either = a.words[i] | b.words[i];
+		while (both != 0) {
+			both &= both - 1;
+			++inter;
+		}
+		while (either != 0) {
+			either &= either - 1;
+			++uni;
+		}
+	}
+}
 
 struct WindowCandidate {
 	int x0 = 0;
@@ -5374,6 +5505,18 @@ struct WindowCandidate {
 	bool used = false;
 	// 同 WindowRect::occlude_last：上一帧的遮挡判定缓存。
 	uint8_t occlude_last = 0;
+	// 验收失败后已经重试过的帧数；超过 WindowCandidateRetryLimit 才丢弃。
+	uint8_t reject_count = 0;
+	// 候选真正覆盖的 8x8 格子。矩形来源的候选按格子填满；帧差来源的
+	// 保留真实的 L 形 / 分叉形状。
+	WindowBlockMask mask = {};
+};
+
+// window_finalize_candidate 的验收结果。
+enum class WindowAccept {
+	Registered,  // 已登记为窗口
+	Retry,       // 画面层面暂时不达标（纸色 / 边框还没到位），可换下一帧再试
+	Reject,      // 结构性拒绝，重试也不会通过
 };
 
 std::array<WindowCandidate, MaxWindowCandidates> window_candidates = {};
@@ -5395,6 +5538,13 @@ uint32_t scene_vga_total    = 0;
 uint32_t scene_vga_flush_at = 2048;
 
 // 按写入点 (cs:ip) 聚合后整体重写，避免每字节一行日志。
+#pragma endregion
+
+// ============================================================================
+// 模块 4 · 场景帧、VGA 写追踪与栈转储
+// 写点聚合、blit 序列记录、场景帧重置/刷新、栈与 VGA 站点转储。
+// ============================================================================
+#pragma region Module 4 - Scene frames and VGA write tracing
 void dump_scene_vga_sites()
 {
 	std::FILE* file = sea2_trace_fopen("sea2_scene_vga.txt", "wt");
@@ -5560,9 +5710,6 @@ void SEA2_HD_NoteVgaWrite(const uint32_t planar_offset, const uint8_t plane_mask
 	static bool first_write_logged = false;
 	if (!first_write_logged) {
 		first_write_logged = true;
-		diag("WINPROBE first write offset=%u planes=%u",
-		     static_cast<unsigned>(planar_offset),
-		     static_cast<unsigned>(plane_mask));
 	}
 	if (!vga_write_dirty) {
 		vga_write_order = blit_order;
@@ -5631,13 +5778,6 @@ std::unordered_map<uint32_t, uint32_t> blit_seq_string_max = {};
 std::chrono::steady_clock::time_point blit_seq_clock_start = {};
 constexpr uint32_t BlitSeqMaxLines = 200000;
 constexpr uint32_t BlitSeqFullScreenArea = 320u * 200u;
-
-// Frame dumping: `sea2_hd_frame_dump = N` writes every Nth frame to
-// `sea2_frames/f_NNNNN.png`, which is the only way to tell which moment of a
-// trace shows the screen that is being investigated.
-int sea2_hd_frame_dump_interval = 0;
-uint32_t sea2_hd_frame_dumps    = 0;
-constexpr uint32_t FrameDumpMax = 4000;
 
 void blit_seq(const char* format, ...)
 {
@@ -5943,24 +6083,6 @@ void SEA2_HD_TraceDosOpen(const char* name, const uint16_t handle,
 		sea2_font_handle = handle;
 	}
 	sea2_dos_names[handle] = lower;
-	// 临时诊断：记录打开过的文件，用来对照立绘 blit 出现时加载的是哪个文件。
-	{
-		static int open_logged = 0;
-		if (open_logged < 300) {
-			// INT 21 进入时栈顶是 CPU 压入的 IP/CS，就是真正的调用点。
-			const uint16_t ss_seg = SegValue(ss);
-			const uint16_t sp     = static_cast<uint16_t>(reg_esp);
-			const uint16_t ret_ip = mem_readw(PhysicalMake(ss_seg, sp));
-			const uint16_t ret_cs = mem_readw(
-			        PhysicalMake(ss_seg, static_cast<uint16_t>(sp + 2)));
-			diag("DOSOPEN handle=%04X name=%s ptr=%04X:%04X stack=%04X:%04X",
-			     static_cast<unsigned>(handle), lower.c_str(),
-			     static_cast<unsigned>(name_ds),
-			     static_cast<unsigned>(name_dx),
-			     static_cast<unsigned>(ret_cs), static_cast<unsigned>(ret_ip));
-			++open_logged;
-		}
-	}
 	if (!sea2_hd_string_trace) {
 		return;
 	}
@@ -5981,39 +6103,8 @@ void SEA2_HD_TraceDosRead(const uint16_t ds, const uint16_t dx,
 	if (len < 16) {
 		return;
 	}
-	// 临时诊断：立绘候选文件的每次读取（文件、偏移、长度），用来定位素材记录。
-	{
-		const auto it = sea2_dos_names.find(handle);
-		if (it != sea2_dos_names.end()) {
-			const auto& name = it->second;
-			const bool interesting = name.find("char") != std::string::npos ||
-			                         name.find("kao") != std::string::npos ||
-			                         name.find("opgraph") != std::string::npos ||
-			                         name.find("graph") != std::string::npos ||
-			                         name.find("event") != std::string::npos;
-			if (interesting) {
-				static int fileio_logged = 0;
-				if (fileio_logged < 800) {
-					diag("FILEIO name=%s offset=%u len=%u",
-					     name.c_str(),
-					     static_cast<unsigned>(file_offset),
-					     static_cast<unsigned>(len));
-					++fileio_logged;
-				}
-			}
-		}
-	}
 	if (handle != sea2_font_handle) {
 		return;
-	}
-	// 宽松日志：无论 len 是不是 28 都记录前几次，看看游戏怎么读 1.PAT
-	static int reads_logged = 0;
-	if (reads_logged < 400) {
-		diag("FONTREAD offset=%u len=%u handle=%u",
-		     static_cast<unsigned>(file_offset),
-		     static_cast<unsigned>(len),
-		     static_cast<unsigned>(handle));
-		++reads_logged;
 	}
 	if (len == 28) {
 		// 1.PAT stores glyphs in 512-byte sectors: 18 glyphs of 28 bytes
@@ -6048,9 +6139,6 @@ void SEA2_HD_TraceDosRead(const uint16_t ds, const uint16_t dx,
 					                   bitmap.data());
 					static int symbol_reads_logged = 0;
 					if (is_symbol && symbol_reads_logged < 500) {
-						diag("SYMREAD record=%u first_bits=%02X%02X%02X%02X",
-						     static_cast<unsigned>(record),
-						     bitmap[0], bitmap[1], bitmap[2], bitmap[3]);
 						++symbol_reads_logged;
 					}
 				}
@@ -6343,25 +6431,12 @@ void SEA2_HD_TraceBlitterEntry(const uint16_t ip)
 				        cell_record < sea2_glyph_map::FirstRecord;
 				static int symbol_blits_logged = 0;
 				if (symbol_cell && symbol_blits_logged < 500) {
-					diag("SYMBLIT x=%u y=%u record=%u lookup=%u announced=%u "
-					     "first_bits=%02X%02X",
-					     static_cast<unsigned>(x * 8),
-					     static_cast<unsigned>(y),
-					     static_cast<unsigned>(cell_record),
-					     static_cast<unsigned>(record),
-					     static_cast<unsigned>(announced_record),
-					     bitmap[0], bitmap[1]);
 					++symbol_blits_logged;
 				}
 			}
 			if (record == 0 && text_caller) {
 				++glyph_miss_total;
 				if (glyph_miss_total <= 200) {
-					diag("GLYPHMISS #%u x=%u y=%u pending=%u",
-					     static_cast<unsigned>(glyph_miss_total),
-					     static_cast<unsigned>(x * 8),
-					     static_cast<unsigned>(y),
-					     static_cast<unsigned>(announced_record));
 				}
 			}
 		} else if (width == 1 && height == 16) {
@@ -6941,7 +7016,6 @@ void SEA2_HD_SetMode(const std::string& mode, const std::string& assets_path)
 	hd_enabled = new_hd_enabled;
 	// 只在 HD 开启时跟踪显存写入；关闭时页处理器里只剩一次布尔判断。
 	sea2_hd_vga_write_trace = hd_enabled;
-	diag("WINPROBE armed=%d", sea2_hd_vga_write_trace ? 1 : 0);
 	if (!hd_enabled) {
 		window_rect_count = 0;
 		window_order      = 0;
@@ -7012,6 +7086,41 @@ bool SEA2_HD_NeedsFrame()
 	return false;
 }
 
+// 静态帧节流：源帧与上一帧完全一致时，合成结果只可能因为内部状态（立绘
+// 锁存、窗口候选年龄、自举计数）随时间推进而改变，而像素本身没有变化。
+// 这类帧整帧重算（并整帧上传 16MB 纹理）是港口 / 建筑等静态画面卡顿的主因。
+// 这里每隔 StaticFrameInterval 帧放行一帧，其余直接跳过合成与上传；状态机
+// 最多延后几帧推进，画面没有任何变化。
+bool SEA2_HD_WantsFrame(const uint32_t* source, const int source_width,
+                        const int source_height)
+{
+	if (!hd_enabled || !source || source_width != VgaWidth ||
+	    source_height != VgaHeight) {
+		return true;
+	}
+	if (frame_dirty) {
+		return true;
+	}
+	static std::vector<uint32_t> last_source;
+	static int skip_count = 0;
+
+	const auto count = static_cast<size_t>(source_width) * source_height;
+	const bool same = last_source.size() == count &&
+	                  std::memcmp(last_source.data(), source,
+	                              count * sizeof(uint32_t)) == 0;
+	if (!same) {
+		last_source.assign(source, source + count);
+		skip_count = 0;
+		return true;
+	}
+	if (skip_count > 0) {
+		--skip_count;
+		return false;
+	}
+	skip_count = StaticFrameInterval - 1;
+	return true;
+}
+
 void SEA2_HD_AdvanceFrame()
 {
 	blit_seq_flush_frame();
@@ -7027,16 +7136,6 @@ void SEA2_HD_AdvanceFrame()
 	}
 }
 
-void SEA2_HD_SetFrameDump(const int interval)
-{
-	sea2_hd_frame_dump_interval = std::max(interval, 0);
-	sea2_hd_frame_dumps         = 0;
-	if (sea2_hd_frame_dump_interval > 0) {
-		LOG_MSG("SEA2HD: dumping every %dth frame into sea2_frames/",
-		        sea2_hd_frame_dump_interval);
-	}
-}
-
 void SEA2_HD_SetSceneGate(const bool enabled)
 {
 	sea2_scene_gate_enabled = enabled;
@@ -7045,52 +7144,6 @@ void SEA2_HD_SetSceneGate(const bool enabled)
 		sea2_scene          = Sea2Scene::Unknown;
 		scene_probe_pending = false;
 	}
-}
-
-// The frame is handed over in the very same 32-bit BGRX layout that is
-// composited, so the dump shows exactly what the game put on screen.
-void SEA2_HD_DumpFrame(const void* pixels, const int pitch, const int width,
-                       const int height)
-{
-	if (sea2_hd_frame_dump_interval <= 0 || !pixels || width != VgaWidth ||
-	    height != VgaHeight || sea2_hd_frame_dumps >= FrameDumpMax) {
-		return;
-	}
-
-	const auto frame = blit_seq_frames;
-	if (frame % static_cast<uint32_t>(sea2_hd_frame_dump_interval) != 0) {
-		return;
-	}
-	++sea2_hd_frame_dumps;
-
-	auto* surface = SDL_CreateRGBSurfaceWithFormat(
-	        0, width, height, 32, SDL_PIXELFORMAT_RGBA32);
-	if (!surface) {
-		return;
-	}
-
-	if (SDL_LockSurface(surface) == 0) {
-		for (int y = 0; y < height; ++y) {
-			auto* out = static_cast<uint8_t*>(surface->pixels) +
-			            static_cast<size_t>(y) * surface->pitch;
-			const auto* in = static_cast<const uint8_t*>(pixels) +
-			                 static_cast<size_t>(y) * pitch;
-			for (int x = 0; x < width; ++x) {
-				out[x * 4 + 0] = in[x * 4 + 2];
-				out[x * 4 + 1] = in[x * 4 + 1];
-				out[x * 4 + 2] = in[x * 4 + 0];
-				out[x * 4 + 3] = 0xff;
-			}
-		}
-		SDL_UnlockSurface(surface);
-
-		std::filesystem::create_directories("sea2_frames");
-		char name[64] = {};
-		std::snprintf(name, sizeof(name), "sea2_frames/f_%05u.png",
-		              static_cast<unsigned>(frame));
-		IMG_SavePNG(surface, name);
-	}
-	SDL_FreeSurface(surface);
 }
 
 // ---------------------------------------------------------------
@@ -7128,6 +7181,13 @@ uint64_t hash_panel_region(const uint32_t* source, const int source_width)
 	return hash;
 }
 
+#pragma endregion
+
+// ============================================================================
+// 模块 5 · 港口面板与港口地图
+// 港口面板数字扫描、地图模板定位、调色板测量、地图绘制与载入。
+// ============================================================================
+#pragma region Module 5 - Port panel and port map
 int scan_panel_digits(const uint32_t* source, const int source_width)
 {
 	if (source_width != VgaWidth) {
@@ -7433,77 +7493,6 @@ bool locate_port_map(
 	return true;
 }
 
-// Writes what the game shows and what was composited over it for the very same
-// frame, so a region that stays low resolution can be told apart from one that
-// was drawn at the wrong place.
-void diag_port_cells(const uint32_t* source, const int source_width,
-                     const uint32_t* destination, const int destination_stride,
-                     const char* states)
-{
-	const auto started = port_map_diags++;
-	diag("PORTCELLS frame=%u off=%d,%d", composite_count, port_map_offset_x,
-	     port_map_offset_y);
-	for (int ty = 0; ty < PortMapCells; ++ty) {
-		char row_text[PortMapCells + 1] = {};
-		std::memcpy(row_text, states + ty * PortMapCells, PortMapCells);
-		diag("PORTCELLS %s", row_text);
-	}
-
-	std::filesystem::create_directories("sea2_portcell");
-	char name[96] = {};
-	std::snprintf(name, sizeof(name), "sea2_portcell/f%05u_src.png", started);
-	auto* src = SDL_CreateRGBSurfaceWithFormat(0, PortMapWindowSize,
-	                                          PortMapWindowSize, 32,
-	                                          SDL_PIXELFORMAT_RGBA32);
-	if (src && SDL_LockSurface(src) == 0) {
-		for (int y = 0; y < PortMapWindowSize; ++y) {
-			auto* out = static_cast<uint8_t*>(src->pixels) +
-			            static_cast<size_t>(y) * src->pitch;
-			const auto* in = source +
-			                 static_cast<size_t>(PortMapWindowY + y) *
-			                         source_width +
-			                 PortMapWindowX;
-			for (int x = 0; x < PortMapWindowSize; ++x) {
-				out[x * 4 + 0] = static_cast<uint8_t>((in[x] >> 16) & 0xff);
-				out[x * 4 + 1] = static_cast<uint8_t>((in[x] >> 8) & 0xff);
-				out[x * 4 + 2] = static_cast<uint8_t>(in[x] & 0xff);
-				out[x * 4 + 3] = 0xff;
-			}
-		}
-		SDL_UnlockSurface(src);
-		IMG_SavePNG(src, name);
-	}
-	if (src) {
-		SDL_FreeSurface(src);
-	}
-
-	std::snprintf(name, sizeof(name), "sea2_portcell/f%05u_dst.png", started);
-	const auto size = PortMapWindowSize * HdScale;
-	auto* dst = SDL_CreateRGBSurfaceWithFormat(0, size, size, 32,
-	                                          SDL_PIXELFORMAT_RGBA32);
-	if (dst && SDL_LockSurface(dst) == 0) {
-		for (int y = 0; y < size; ++y) {
-			auto* out = static_cast<uint8_t*>(dst->pixels) +
-			            static_cast<size_t>(y) * dst->pitch;
-			const auto* in = destination +
-			                 static_cast<size_t>(PortMapWindowY * HdScale + y) *
-			                         destination_stride +
-			                 PortMapWindowX * HdScale;
-			for (int x = 0; x < size; ++x) {
-				out[x * 4 + 0] = static_cast<uint8_t>((in[x] >> 16) & 0xff);
-				out[x * 4 + 1] = static_cast<uint8_t>((in[x] >> 8) & 0xff);
-				out[x * 4 + 2] = static_cast<uint8_t>(in[x] & 0xff);
-				out[x * 4 + 3] = 0xff;
-			}
-		}
-		SDL_UnlockSurface(dst);
-		IMG_SavePNG(dst, name);
-	}
-	if (dst) {
-		SDL_FreeSurface(dst);
-	}
-}
-
 // How much of the window is black, sampled. A screen the game is still painting
 // is mostly black, one that is simply something else is not.
 int dark_pixels(const uint32_t* source, const int source_width)
@@ -7574,38 +7563,6 @@ void port_panel_mask(const uint32_t* source, const int source_width,
 			y = end;
 		}
 	}
-}
-
-// Saves the 384x384 map window of a frame, used to look at the frames in which
-// the map was not replaced.
-void dump_port_window(const uint32_t* source, const int source_width,
-                      const char* path)
-{
-	auto* surface = SDL_CreateRGBSurfaceWithFormat(0, PortMapWindowSize,
-	                                              PortMapWindowSize, 32,
-	                                              SDL_PIXELFORMAT_RGBA32);
-	if (!surface) {
-		return;
-	}
-	if (SDL_LockSurface(surface) == 0) {
-		for (int y = 0; y < PortMapWindowSize; ++y) {
-			auto* out = static_cast<uint8_t*>(surface->pixels) +
-			            static_cast<size_t>(y) * surface->pitch;
-			const auto* in = source +
-			                 static_cast<size_t>(PortMapWindowY + y) *
-			                         source_width +
-			                 PortMapWindowX;
-			for (int x = 0; x < PortMapWindowSize; ++x) {
-				out[x * 4 + 0] = static_cast<uint8_t>((in[x] >> 16) & 0xff);
-				out[x * 4 + 1] = static_cast<uint8_t>((in[x] >> 8) & 0xff);
-				out[x * 4 + 2] = static_cast<uint8_t>(in[x] & 0xff);
-				out[x * 4 + 3] = 0xff;
-			}
-		}
-		SDL_UnlockSurface(surface);
-		IMG_SavePNG(surface, path);
-	}
-	SDL_FreeSurface(surface);
 }
 
 // The game fades its screen out whenever it leaves the map, so for a few frames
@@ -7995,23 +7952,6 @@ void update_port_map(const uint32_t* source, const int source_width)
 			                           relation_window_of(), source, source_width,
 			                           port_map_palette_pairs) ||
 			                    !port_map_palette_pairs.empty();
-			if (port_map_rel_logs < 40) {
-				++port_map_rel_logs;
-				diag("PORTREL keep x=%d y=%d score=%d colours=%zu frame=%u",
-				     port_map_offset_x, port_map_offset_y, relation_keep_score,
-				     port_map_palette_pairs.size(), composite_count);
-				if (port_map_rel_logs <= 8) {
-					std::string line = {};
-					for (const auto& [colour, screen] :
-					     port_map_palette_pairs) {
-						char item[32] = {};
-						std::snprintf(item, sizeof(item), " %06x>%06x", colour,
-						              screen);
-						line += item;
-					}
-					diag("PORTRELMAP%s", line.c_str());
-				}
-			}
 			return;
 		}
 
@@ -8046,13 +7986,6 @@ void update_port_map(const uint32_t* source, const int source_width)
 			                         port_map_palette_pairs)) {
 				port_map_visible  = true;
 				port_map_measured = true;
-				if (port_map_rel_logs < 40) {
-					++port_map_rel_logs;
-					diag("PORTPANEL keep x=%d y=%d panels=%d score=%d rest=%d rel=%d frame=%u",
-					     port_map_offset_x, port_map_offset_y, panels,
-					     visible_cells, rest, panels_by_relations ? 1 : 0,
-					     composite_count);
-				}
 				return;
 			}
 		}
@@ -8072,13 +8005,6 @@ void update_port_map(const uint32_t* source, const int source_width)
 		                         true)) {
 			port_map_visible  = true;
 			port_map_measured = true;
-			if (port_map_fade_logs < PortMapDiagCount) {
-				++port_map_fade_logs;
-				diag("PORTFADE keep x=%d y=%d rel=%d colours=%zu dark=%d frame=%u",
-				     port_map_offset_x, port_map_offset_y, relation_keep,
-				     port_map_palette_pairs.size(),
-				     dark_pixels(source, source_width), composite_count);
-			}
 			return;
 		}
 	}
@@ -8143,93 +8069,14 @@ void update_port_map(const uint32_t* source, const int source_width)
 			// either fades its palette in or uses a time of day between the stored
 			// ones. The palette is therefore read off the frame itself, and the
 			// artwork is drawn with those very colours.
-			if (port_map_rel_logs < 40) {
-				++port_map_rel_logs;
-				diag("PORTREL entry=%u x=%d y=%d score=%d colours=%zu frame=%u",
-				     map.index, port_map_offset_x, port_map_offset_y, best,
-				     port_map_palette_pairs.size(), composite_count);
-			}
 		} else if (repeat) {
-			diag("PORTMAP scroll %d,%d -> %d,%d frame=%u", keep_x * PortMapStep,
-			     keep_y * PortMapStep, port_map_offset_x, port_map_offset_y,
-			     composite_count);
 		} else {
 			LOG_MSG("SEA2HD: Port map %u at tile %d,%d", map.index, step_x,
 			        step_y);
-			diag("PORTMAP entry=%u x=%d y=%d frame=%u", map.index,
-			     port_map_offset_x, port_map_offset_y, composite_count);
 		}
 		return;
 	}
 
-	// The map that was drawn a moment ago is gone: this is the frame that shows
-	// in the game's own resolution. It is logged and written out once per
-	// transition, so a flash that is still seen can be looked at directly.
-	if (port_map_drew_last) {
-		if (port_map_loss_logs < 40) {
-			++port_map_loss_logs;
-			diag("PORTDROP frame=%u off=%d,%d score=%d rel=%d scaled=%d fit=%.3f/%.3f/%.3f dark=%d best=%d known=%d",
-			     composite_count, keep_x * PortMapStep, keep_y * PortMapStep,
-			     keep_score, relation_keep, scaled_ok ? 1 : 0, scale[0],
-			     scale[1], scale[2], dark_pixels(source, source_width),
-			     best_any, known_any);
-		}
-		if (port_map_loss_dumps < 12) {
-			++port_map_loss_dumps;
-			std::filesystem::create_directories("sea2_portloss");
-			char name[64] = {};
-			std::snprintf(name, sizeof(name), "sea2_portloss/drop%05u.png",
-			              composite_count);
-			dump_port_window(source, source_width, name);
-		}
-	}
-
-	// The map may still be there, only shifted or recoloured; such a frame is
-	// logged and kept, because it is the one that shows for a moment before the
-	// artwork comes back. A screen that is still black is skipped: that is the
-	// game painting, not the map.
-	if (port_map_miss_logs < 40) {
-		++port_map_miss_logs;
-		diag("PORTMISSLOST frame=%u best=%d known=%d dark=%d", composite_count,
-		     best_any, known_any, dark_pixels(source, source_width));
-	}
-	if (port_map_miss_logs <= 4 && best_any >= 20) {
-		std::filesystem::create_directories("sea2_portloss");
-		char name[64] = {};
-		std::snprintf(name, sizeof(name), "sea2_portloss/miss%05u.png",
-		              composite_count);
-		dump_port_window(source, source_width, name);
-	}
-
-	// Something else is on screen. The first few misses are written out, because
-	// they say whether the window is simply another screen or whether the map is
-	// drawn with colours that no longer match.
-	if (port_map_diags < PortMapDiagCount && composite_count % 30 == 0) {
-		++port_map_diags;
-		std::unordered_map<uint32_t, int> colours = {};
-		for (int y = 0; y < PortMapWindowSize; y += 8) {
-			const auto* row = source +
-			                  static_cast<size_t>(PortMapWindowY + y) *
-			                          source_width +
-			                  PortMapWindowX;
-			for (int x = 0; x < PortMapWindowSize; x += 8) {
-				++colours[row[x] & 0x00ffffff];
-			}
-		}
-		diag("PORTMISS frame=%u keep=%d best=%d known=%d", composite_count,
-		     keep_score, best_any, known_any);
-		for (auto i = 0; i < 4 && !colours.empty(); ++i) {
-			auto top = colours.begin();
-			for (auto it = colours.begin(); it != colours.end(); ++it) {
-				if (it->second > top->second) {
-					top = it;
-				}
-			}
-			diag("PORTMISS colour %06x n=%d", static_cast<unsigned>(top->first),
-			     top->second);
-			colours.erase(top);
-		}
-	}
 	port_map_retry = PortMapRetryFrames;
 }
 
@@ -8429,13 +8276,6 @@ void draw_port_map(const uint32_t* source, const int source_width,
 			state = port_map_measured ? 2 : 1;
 		}
 	}
-	if (state != port_map_last_state && port_map_state_logs < 80) {
-		++port_map_state_logs;
-		diag("PORTSTATE %d->%d frame=%u x=%d y=%d sel=%d",
-		     port_map_last_state, state, composite_count, port_map_offset_x,
-		     port_map_offset_y, port_map_selected);
-	}
-	port_map_last_state = state;
 
 	if (!port_map_visible || port_map_selected < 0) {
 		return;
@@ -8493,11 +8333,6 @@ void draw_port_map(const uint32_t* source, const int source_width,
 	};
 
 	const auto art_stride = PortMapSize * HdScale;
-	// Reconnaissance: which cells were replaced this frame and which were left
-	// alone, so a region that stays low resolution can be looked at directly.
-	const auto trace_cells = port_map_diags < PortMapDiagCount &&
-	                         composite_count % 30 == 0;
-	char states[PortMapCellCount + 1] = {};
 	for (int ty = 0; ty < PortMapCells; ++ty) {
 		for (int tx = 0; tx < PortMapCells; ++tx) {
 			const auto source_x = PortMapWindowX + tx * PortMapStep;
@@ -8519,13 +8354,7 @@ void draw_port_map(const uint32_t* source, const int source_width,
 			}
 			const auto whole = same == PortMapStep * PortMapStep;
 			if (!whole && same < PortMapPartialCell) {
-				if (trace_cells) {
-					states[ty * PortMapCells + tx] = 'x';
-				}
 				continue;
-			}
-			if (trace_cells) {
-				states[ty * PortMapCells + tx] = whole ? 'W' : 'p';
 			}
 
 			for (int y = 0; y < PortMapStep; ++y) {
@@ -8566,17 +8395,6 @@ void draw_port_map(const uint32_t* source, const int source_width,
 					}
 				}
 			}
-		}
-	}
-
-	if (trace_cells) {
-		auto skipped = 0;
-		for (const auto state : states) {
-			skipped += state == 'x' ? 1 : 0;
-		}
-		if (skipped >= 4) {
-			diag_port_cells(source, source_width, destination,
-			                destination_stride, states);
 		}
 	}
 }
@@ -8750,6 +8568,13 @@ bool load_port_map_art(const uint32_t index)
 // 商店内景图（方案 B：区域重采样）
 //
 // 进入港口商店时，左上角那幅“货架 + 店主”的画并不是任何一个资源文件里能
+#pragma endregion
+
+// ============================================================================
+// 模块 6 · 内景高清素材、图层占位与场景图
+// 图层占位声明、PNG 载入、场景调色板、内景图绘制与预载。
+// ============================================================================
+#pragma region Module 6 - Interior HD assets and scene art
 // 直接取到的位图：CHAR / KAO / PORTCHIP 以及所有 DAT 都对不上（运行时解包
 // 缓冲区已经逐字节核对过）。所以按方案 B 处理：把该区域从截帧里放大 4 倍，
 // 运行时再用截帧的低清版本逐像素校验——只有当前帧确实属于这张画的像素才换
@@ -8862,17 +8687,16 @@ const ScenePictureArt* scene_picture_art = nullptr;
 
 // 本帧已经被高清素材（立绘、内景小画）占据的源像素。
 //
-// 游戏里的窗口是"先铺一整块底、再在上面画立绘/内景"，VGA 写追踪拿到的
-// 窗口矩形因此把之后才画上去的立绘也包在里面。window_restore_pixels 若
-// 按矩形整块恢复，就会把高清立绘/内景改回 4x 原始像素 —— 这正是对话框
-// 和主菜单里人物立绘时有时无、开几次后几乎必然失效的原因。
-// 画过高清素材的位置记在这里，恢复窗口像素时跳过。
-std::array<uint8_t, VgaWidth * VgaHeight> hd_art_mask = {};
-
 // 本帧被第1层判定为"仍是底图本身"的格子（belongs 通过）。海面波动、
 // 调色板轮转会让这些格子与自举快照不同，但它们不是窗口内容；第2层
 // window_restore_pixels() 据此保留高清，不再把底图误恢复成 4 倍原像素。
 std::array<uint8_t, VgaWidth * VgaHeight> frame_map_keep = {};
+
+// 本帧由"整块高清美术"占据的源像素（目前是建筑内景小画）。
+// 这些像素与底图参考必然不同，但它们是高清素材本身，第2层恢复时绝不能退回
+// 4 倍原像素。它与 frame_map_keep 分开：港口整幅框体做全屏恢复时不再相信
+// frame_map_keep（对话框纸色也会被颜色类判成底图），只相信这里和立绘掩码。
+std::array<uint8_t, VgaWidth * VgaHeight> frame_hd_art = {};
 
 // 本帧底图参考（低清）里每一格的原始像素。只有被 art.low 覆盖到的格子
 // valid=1。用它回答一个很具体的问题：这一格画面和参考底图逐像素相同吗？
@@ -8881,18 +8705,6 @@ std::array<uint8_t, VgaWidth * VgaHeight> frame_map_keep = {};
 // 底图格当成遮挡停画了。
 std::array<uint32_t, VgaWidth * VgaHeight> frame_reference_low   = {};
 std::array<uint8_t, VgaWidth * VgaHeight> frame_reference_valid = {};
-
-void mark_hd_art(const int x, const int y, const int width, const int height)
-{
-	const int x0 = std::max(0, x);
-	const int y0 = std::max(0, y);
-	const int x1 = std::min(VgaWidth, x + width);
-	const int y1 = std::min(VgaHeight, y + height);
-	for (int py = y0; py < y1; ++py) {
-		auto* row = hd_art_mask.data() + static_cast<size_t>(py) * VgaWidth;
-		std::fill(row + x0, row + x1, static_cast<uint8_t>(1));
-	}
-}
 
 // 第3层（主菜单 / 计算器）与第4层（是否选择框）的占位矩形。
 //
@@ -9516,6 +9328,16 @@ void draw_scene_picture(const ScenePictureArt& art, const uint32_t* source,
 			if (!belongs(crow[x], srow[x])) {
 				continue;
 			}
+			// 这一格已经换成内景高清美术。登记到 frame_hd_art，window_restore
+			// 才会保留它；不能记进 frame_map_keep —— 港口整幅框体做全屏恢复时
+			// 会忽略 frame_map_keep（对话框纸色也会被颜色类判成底图）。
+			{
+				const int sx = art.x + x;
+				const int sy = art.y + y;
+				if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
+					frame_hd_art[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
+				}
+			}
 			const auto* tile = hrow + x * HdScale;
 			if (!identity) {
 				auto* block = drow + x * HdScale;
@@ -9538,8 +9360,6 @@ void draw_scene_picture(const ScenePictureArt& art, const uint32_t* source,
 			}
 		}
 	}
-	// 这张内景已经画上去了：记下来，别让覆盖它的窗口矩形把它恢复成 4x。
-	mark_hd_art(art.x, art.y, art.width, art.height);
 }
 
 // ---------------------------------------------------------------
@@ -9587,6 +9407,13 @@ struct PointerGuard {
 	}
 };
 
+#pragma endregion
+
+// ============================================================================
+// 模块 7 · 指针覆盖与参考距离
+// 像素参考距离、指针像素登记、指针覆盖绘制与遮挡更新。
+// ============================================================================
+#pragma region Module 7 - Pointer overlay and reference distance
 int reference_distance(const uint32_t a, const uint32_t b)
 {
 	int distance = 0;
@@ -9784,6 +9611,13 @@ void update_game_pointer(const uint32_t* source, const int source_width,
 	}
 }
 
+#pragma endregion
+
+// ============================================================================
+// 模块 8 · 主合成（第 1 层高清底图）
+// draw_frame_picture：自举低清参考、第 1 层底图合成、文字/数字格重绘。
+// ============================================================================
+#pragma region Module 8 - Main composite (layer 1 background)
 void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
                         const int source_width, uint32_t* destination,
                         const int destination_stride)
@@ -9826,8 +9660,16 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			clean = false;
 			break;
 		}
+		// 自举只能发生在已经稳定的港口/海面场景。原代码只在计算校验和时
+		// 排除建筑，却没有排除后面的稳定计数和参考图截取：于是进入建筑后
+		// 即使 scene_in_building 已经为真，checksum 仍会一直保持 0，连续
+		// 8 帧后反而把建筑里的菜单画面学成港口底图参考。这正是一两秒后
+		// 原底图繁体字开始穿透菜单的来源。
+		if (scene_in_building || scene_probe_pending || building_probe_frames > 0) {
+			clean = false;
+		}
 		uint32_t checksum = 2166136261u;
-		if (clean && !scene_in_building) {
+		if (clean) {
 			for (int y = 0; y < height; ++y) {
 				const auto* srow = row_at(y);
 				const auto* crow = art.cell_opaque.data() +
@@ -9909,9 +9751,10 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 				}
 			};
 			// 文字格、数字格的坐标是内容坐标（不含顶部 40 像素黑边）。
+			// 不再识别、保留底图里的"美术字"：那些文字本质上是图画，若作为
+			// 参考文字留在这里，后面会把原底图的字形带进窗口合成，形成穿透。
 			for (const auto& cell : text_cells) {
-				flatten_cell(cell.x - art.x,
-				             ContentYOffset + cell.y - art.y,
+				flatten_cell(cell.x - art.x, ContentYOffset + cell.y - art.y,
 				             TextGlyphWidth, TextGlyphHeight);
 			}
 			for (const auto& cell : ascii_cells) {
@@ -9925,11 +9768,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			// 别的界面当成参考图。
 			if (art.palette.size() + 2 >= ShopPictureMaxPalette) {
 				art.bootstrap_pending = false;
-				diag("FRAMEBOOT %s palette=%d frames=%d waited=%d",
-				     art.name.c_str(),
-				     static_cast<int>(art.palette.size()),
-				     static_cast<int>(art.bootstrap_frames),
-				     static_cast<int>(art.bootstrap_waited));
 				LOG_MSG("SEA2HD: Bootstrapped scene reference %s from screen",
 				        art.name.c_str());
 			} else {
@@ -9974,8 +9812,14 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	// 那里的界面被压住了，画高清只会把对话框糊掉。
 	static std::vector<uint8_t> window_mask;
 	window_mask.assign(static_cast<size_t>(width) * height, 0);
-	const auto mask_rect = [&](const int x0, const int y0, const int x1,
-	                           const int y1) {
+	// 还没登记成窗口的候选单独一张掩码。候选只是"这里写了一块"的猜测，
+	// 开合动画、指针划过的轨迹都会生成候选；它们不该像真窗口那样否决
+	// "这一格仍是底图"的记账，否则候选矩形里被游戏顺手重画的底图会在恢复
+	// 阶段整块退回 4 倍原始像素——资料框还没展开，下面的底图就已经变低清。
+	static std::vector<uint8_t> candidate_mask;
+	candidate_mask.assign(static_cast<size_t>(width) * height, 0);
+	const auto mask_rect = [&](std::vector<uint8_t>& mask, const int x0,
+	                           const int y0, const int x1, const int y1) {
 		const int cx0 = std::max(0, x0 - WindowOcclusionMargin);
 		const int cy0 = std::max(0, y0 - WindowOcclusionMargin);
 		const int cx1 = std::min(width, x1 + WindowOcclusionMargin);
@@ -9984,7 +9828,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			return;
 		}
 		for (int y = cy0; y < cy1; ++y) {
-			auto* row = window_mask.data() + static_cast<size_t>(y) * width;
+			auto* row = mask.data() + static_cast<size_t>(y) * width;
 			std::fill(row + cx0, row + cx1, static_cast<uint8_t>(1));
 		}
 	};
@@ -10000,7 +9844,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		if (frame_base_known && window.batch < frame_base_batch) {
 			continue;
 		}
-		mask_rect(window.x - art.x, window.y - art.y,
+		mask_rect(window_mask, window.x - art.x, window.y - art.y,
 		          window.x - art.x + window.width,
 		          window.y - art.y + window.height);
 	}
@@ -10019,7 +9863,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		    ch * 100 >= VgaHeight * WindowMaxScreenPercent) {
 			continue;
 		}
-		mask_rect(candidate.x0 - art.x, candidate.y0 - art.y,
+		mask_rect(candidate_mask, candidate.x0 - art.x, candidate.y0 - art.y,
 		          candidate.x1 + 1 - art.x, candidate.y1 + 1 - art.y);
 	}
 
@@ -10080,54 +9924,24 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 						}
 					}
 				}
-				const int sx = art.x + x;
-				const int sy = art.y + y;
-				if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
-					hd_art_mask[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
-				}
 			}
 		}
 		frame_used_direct_paste = true;
 		if (!direct_logged) {
 			direct_logged = true;
-			diag("SEA2HD: SEADIRECT frame=%u",
-			     static_cast<unsigned>(composite_count));
 		}
 		return;
 	}
 
-	// 第一遍：收集这一帧实际用到的颜色。整屏底图是 16 色画面，换调色板、
-	// 淡入都只是把整份调色板整体换色，颜色种数不变。
+	// 收集这一帧实际用到的颜色，同时按参考调色板的颜色类建直方图。
+	// 旧实现先整屏扫一遍收集颜色、再整屏扫一遍统计，两遍都是 640x400；这里
+	// 合成一遍：新颜色只可能出现在它首次出现的像素之后，所以按同一扫描顺序
+	// 边发现边累计，得到的槽位与直方图和两遍写法完全一致。
 	const int class_count = static_cast<int>(art.palette.size());
 	std::array<uint32_t, FrameScreenColors> screen_colors = {};
 	int screen_color_count                               = 0;
 	int covered                                          = 0;
 	uint64_t screen_luma                                 = 0;
-	for (int y = 0; y < height && screen_color_count < FrameScreenColors; ++y) {
-		const auto* srow = row_at(y);
-		const auto* crow = art.cell_opaque.data() +
-		                   static_cast<size_t>(y) * width;
-		for (int x = 0; x < width; ++x) {
-			if (crow[x] < HdScale * HdScale / 2) {
-				continue;
-			}
-			const auto color = srow[x] & 0x00ffffffu;
-			auto known       = false;
-			for (auto slot = 0; slot < screen_color_count; ++slot) {
-				if (screen_colors[slot] == color) {
-					known = true;
-					break;
-				}
-			}
-			if (!known) {
-				if (screen_color_count >= FrameScreenColors) {
-					continue;
-				}
-				screen_colors[screen_color_count++] = color;
-			}
-		}
-	}
-	// 第二遍：按参考调色板的颜色类做真正的直方图。
 	// 每个类的主导色必须靠全图统计得出：若按"扫描时先遇到的两种颜色"占槽，
 	// 属性面板 / 头像这些在扫描早期出现的覆盖物会把槽位占满，把真正的本色
 	// 挤掉，可信度就会凭空塌掉，整片区域掉回低清。
@@ -10135,6 +9949,22 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	// 每一类这一帧实际看到的像素数。可信度必须相对"看得到的部分"算：
 	// 否则属性面板一打开，被盖住一角的类整类被判不可信，整片区域掉低清。
 	std::array<int, ShopPictureMaxPalette> class_seen = {};
+
+	// 颜色 -> 槽位的微型哈希。整屏只有 16 种颜色，逐像素线性查找十几个槽位
+	// 是这条管线最热的循环；开放寻址后通常一两次探测就命中。
+	constexpr int ColorSlotTableSize = 64;
+	std::array<uint32_t, ColorSlotTableSize> slot_key = {};
+	std::array<int, ColorSlotTableSize> slot_value     = {};
+	slot_value.fill(-1);
+	const auto color_slot = [&](const uint32_t color) {
+		auto index = static_cast<int>((color * 2654435761u) >> 26) &
+		             (ColorSlotTableSize - 1);
+		while (slot_value[index] >= 0 && slot_key[index] != color) {
+			index = (index + 1) & (ColorSlotTableSize - 1);
+		}
+		return index;
+	};
+
 	for (int y = 0; y < height; ++y) {
 		const auto* srow = row_at(y);
 		const auto* crow = art.cell_opaque.data() +
@@ -10149,12 +9979,18 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			++class_seen[cls_id];
 			screen_luma += luma_of(color);
 			++covered;
-			for (auto slot = 0; slot < screen_color_count; ++slot) {
-				if (screen_colors[slot] == color) {
-					++hist[cls_id][slot];
-					break;
+			const auto index = color_slot(color);
+			auto slot        = slot_value[index];
+			if (slot < 0) {
+				if (screen_color_count >= FrameScreenColors) {
+					continue;
 				}
+				slot = screen_color_count++;
+				slot_key[index]     = color;
+				slot_value[index]   = slot;
+				screen_colors[slot] = color;
 			}
+			++hist[cls_id][slot];
 		}
 	}
 
@@ -10357,7 +10193,9 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					continue;
 				}
 				if (cell_row[lx] < HdScale * HdScale / 2 ||
-				    window_mask[static_cast<size_t>(ly) * width + lx] != 0) {
+				    window_mask[static_cast<size_t>(ly) * width + lx] != 0 ||
+				    candidate_mask[static_cast<size_t>(ly) * width + lx] !=
+				            0) {
 					continue;
 				}
 				++inside_box;
@@ -10385,20 +10223,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		}
 		pointer_over_picture = inside_box >= PointerDrawWidth * PointerDrawHeight / 2 &&
 		                       map_pixels * 2 >= inside_box;
-	}
-
-	// 只在窗口数量变化时记一行：确认对话框到底有没有被写追踪登记上，是排查
-	// "面板穿透 / 露出部分掉高清"的第一手依据。
-	static size_t logged_window_count = static_cast<size_t>(-1);
-	if (window_rect_count != logged_window_count) {
-		logged_window_count = window_rect_count;
-		const auto mask_cells = static_cast<int>(
-		        std::count(window_mask.begin(), window_mask.end(),
-		                   static_cast<uint8_t>(1)));
-		diag("FRAMEPIC %s windows=%u mask=%d%% frame=%u", art.name.c_str(),
-		     static_cast<unsigned>(window_rect_count),
-		     mask_cells * 100 / static_cast<int>(window_mask.size()),
-		     composite_count);
 	}
 
 	// 逐矩形判定：这块写入是真的压在框体上的窗口 / 菜单，还是游戏把框体
@@ -10459,9 +10283,19 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 				     ++i) {
 					++run;
 				}
-				if (!belongs(cls[x], color, run,
-				             art.low[static_cast<size_t>(y) * width + x] &
-				                     0x00ffffffu)) {
+				const auto reference =
+				        art.low[static_cast<size_t>(y) * width + x] &
+				        0x00ffffffu;
+				// 长条纯色（对话框纸面、菜单底色）只有与参考逐像素相同才算
+				// 底图本身；与底图差一个色阶的纸色即使落进参考图的某个颜色
+				// 类，也必须算作遮挡物。否则"与右侧主面板重叠的对话框"会被
+				// 判成框体重画（occludes=0），窗口恢复整块跳过，面板高清就从
+				// 对话框里透出来——这正是穿透的记账根源。
+				const bool is_base =
+				        color == reference ||
+				        (run < FrameOverlayRunLength &&
+				         belongs(cls[x], color, run, reference));
+				if (!is_base) {
 					++mismatch;
 				}
 				// 提前收工：剩余采样无论怎么分布，结论都已经定死。
@@ -10559,9 +10393,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		unmask_rect(x0, y0, x1, y1);
 		++rect_skipped;
 		if (composite_count % 60 == 0) {
-			diag("RECTKEEP x=%d y=%d w=%d h=%d type=frame frame=%u",
-			     window.x, window.y, window.width, window.height,
-			     static_cast<unsigned>(composite_count));
 		}
 	}
 	for (auto& candidate : window_candidates) {
@@ -10630,6 +10461,73 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	// 认作底图：只要这格没被窗口压住、颜色也不是覆盖物纸色，就照底图换
 	// 高清。不能因为头像内部被改画（按下高亮、换表情）就整圈放弃——外框
 	// 本来就不属于头像本体，内部怎么变都不影响它。
+	const auto is_overlay_color = [&](const uint32_t color) {
+		for (auto slot = 0; slot < screen_color_count; ++slot) {
+			if (screen_colors[slot] == color && overlay_color[slot]) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// 资料框是否在屏上：数框体矩形里成片的覆盖物纸色。开合动画的每一帧都
+	// 至少留着一块纸面，而资料框立绘可能没被重画、六固定选框也还没被完全
+	// 盖住；只看"立绘这一帧画没画"会因为帧数超时而闪。
+	int profile_dialog_paper_cells = 0;
+	// 这一帧纸面实际占住的范围（屏幕坐标）。开合动画期间纸面比整个矩形小，
+	// 恢复范围要跟着它走，否则还没被纸面盖住的底图会先退回原始像素。
+	int paper_x0 = VgaWidth;
+	int paper_y0 = VgaHeight;
+	int paper_x1 = 0;
+	int paper_y1 = 0;
+	if (portrait_scene_active) {
+		// sy 是底图坐标（内容区从 40 起），屏幕坐标 = sy + ContentYOffset。
+		for (int sy = ProfileDialogTop - ContentYOffset;
+		     sy < ProfileDialogBottom - ContentYOffset; sy += 2) {
+			const auto* prow = row_at(sy);
+			const auto* lrow =
+			        art.low.data() + static_cast<size_t>(sy) * width;
+			int sx = ProfileDialogLeft;
+			while (sx < ProfileDialogRight) {
+				const auto color = prow[sx] & 0x00ffffffu;
+				auto end         = sx + 1;
+				while (end < ProfileDialogRight &&
+				       (prow[end] & 0x00ffffffu) == color) {
+					++end;
+				}
+				// 纸色是成片的大块；底图里的同色散点只有一两像素宽，而且
+				// 与参考底图不同才算"游戏后画的覆盖物"。
+				if (end - sx >= 8 && is_overlay_color(color) &&
+				    color != (lrow[sx] & 0x00ffffffu)) {
+					profile_dialog_paper_cells += (end - sx + 1) / 2;
+					paper_x0 = std::min(paper_x0, sx);
+					paper_x1 = std::max(paper_x1, end);
+					paper_y0 = std::min(paper_y0, sy);
+					paper_y1 = std::max(paper_y1, sy + 2);
+				}
+				sx = end;
+			}
+		}
+	}
+	profile_dialog_paper_on_screen = profile_dialog_paper_cells >= 300;
+	if (profile_dialog_paper_on_screen) {
+		profile_dialog_paint_frame = composite_count;
+		profile_paper_frame = composite_count;
+		profile_paper_left = std::max(ProfileDialogLeft, paper_x0);
+		profile_paper_top =
+		        std::max(ProfileDialogTop, paper_y0 + ContentYOffset);
+		profile_paper_right = std::min(ProfileDialogRight, paper_x1);
+		profile_paper_bottom =
+		        std::min(ProfileDialogBottom, paper_y1 + ContentYOffset);
+		profile_paper_rect_valid = profile_paper_right > profile_paper_left &&
+		                           profile_paper_bottom > profile_paper_top;
+	} else {
+		// 纸面刚消失的几帧继续按最后一帧的纸面处理：收起动画的尾巴不能被
+		// 误当成"框体不在了"，否则那一块会露出底图高清。
+		profile_paper_rect_valid =
+		        profile_paper_frame != 0 &&
+		        composite_count - profile_paper_frame <= 6;
+	}
+
 	constexpr int PortraitFrameSlack = 2;
 	std::array<const DrawCommand*, ScenePortraitBoxes.size()> portrait_frames = {};
 	for (const auto& command : draw_commands) {
@@ -10646,6 +10544,13 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		portrait_frame_paintable[i] = command != nullptr && command->matched_last;
 	}
 	const auto in_portrait_frame_ring = [&](const int sx, const int sy) {
+		// 资料框开着时，压在框体上的装饰外框不能再按底图铺高清，否则会直接
+		// 盖在资料框纸面上（窗口跟踪漏登记的帧尤其明显）。开合动画阶段纸面
+		// 还在，也必须算"开着"。
+		if ((profile_dialog_open() || profile_dialog_paper_on_screen) &&
+		    inside_profile_dialog(sx, sy)) {
+			return false;
+		}
 		for (size_t i = 0; i < portrait_frames.size(); ++i) {
 			if (!portrait_frame_paintable[i]) {
 				continue;
@@ -10702,40 +10607,22 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		}
 		return false;
 	};
-	const auto is_overlay_color = [&](const uint32_t color) {
-		for (auto slot = 0; slot < screen_color_count; ++slot) {
-			if (screen_colors[slot] == color && overlay_color[slot]) {
-				return true;
-			}
-		}
-		return false;
-	};
-
 	// 第二遍：矩形遮挡先定完，然后两道判定——逐格守卫与素材 alpha。
 	// 逐格守卫是安全网：游戏在底图之后画的东西只要没被写追踪登记成窗口，
 	// 矩形这一层就看不见它，但它和"参考图按当前亮度变换后的预测色"必然
 	// 对不上。这一层与窗口登记是否完整无关，所以头像框、人物属性面板这类
 	// 漏登记的界面不会在任何场景、任何阶段被底图高清盖住。
 	//
-	// 诊断：左右面板分别统计"要画的格 / 真正画上的格 / 被矩形挡掉的格 /
-	// 被逐格守卫挡掉的格"。
-	struct CellTally {
-		int candidate = 0;
-		int ok        = 0;
-		int window    = 0;
-		int guard     = 0;
-	};
-	CellTally left_tally = {};
-	CellTally right_tally = {};
-	int considered         = 0;
-	int guarded            = 0;
-	// 窗口 / 候选矩形内部的格子统计：用来确认矩形里到底有多少格没换高清、
-	// 是被哪一道判定挡住的（素材透明 / 逐格守卫）。
-	int win_cells          = 0;
-	int win_drawn          = 0;
-	int win_guard          = 0;
-	int win_opaque         = 0;
 	const int high_stride = width * HdScale;
+	// 资料框纸面（不外扩描边）：候选矩形不再否决底图记账之后，纸面这一块
+	// 仍然必须否决，否则底图高清会从纸面里透出来。描边之外还是底图，不否决。
+	int profile_x0 = 0;
+	int profile_y0 = 0;
+	int profile_x1 = 0;
+	int profile_y1 = 0;
+	const bool profile_dialog_on_screen = profile_dialog_rect(
+	        profile_x0, profile_y0, profile_x1, profile_y1,
+	        ProfilePaperGuard);
 	for (int y = 0; y < height; ++y) {
 		const auto* crow = art.cell_opaque.data() +
 		                   static_cast<size_t>(y) * width;
@@ -10765,11 +10652,11 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		             art.x * HdScale;
 		for (int x = 0; x < width; ++x) {
 			const auto index = static_cast<size_t>(y) * width + x;
-			const bool in_window = window_mask[index] != 0;
+			const bool in_window = window_mask[index] != 0 ||
+			                       candidate_mask[index] != 0;
+			// 只有"已经登记成窗口"的矩形才禁止记账成底图；候选不算。
+			const bool in_registered_window = window_mask[index] != 0;
 			if (crow[x] < HdScale * HdScale / 2) {
-				if (in_window) {
-					++win_opaque;
-				}
 				continue;  // 素材本身透明的格子
 			}
 			const int sx = art.x + x;
@@ -10777,28 +10664,12 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
 			// 直接铺高清底图。这是“减少相互遮挡计算量”的主要收益点。
 			const bool claimed = !claim_mask.empty() && claim_mask[index] != 0;
-			CellTally* tally = nullptr;
-			if (sx < 96) {
-				tally = &left_tally;
-			} else if (sx >= 480) {
-				tally = &right_tally;
-			}
 			if (!claimed) {
-				if (tally != nullptr) {
-					++tally->candidate;
-				}
-				if (window_mask[index] != 0 && tally != nullptr) {
-					++tally->window;
-				}
-				if (in_window) {
-					++win_cells;
-				}
 				// 底层高清照画：窗口矩形只是"游戏写过这块显存"的粗略包围盒，
 				// 矩形里往往大半仍是没被改动的底图（面板只占其中一部分）。
 				// 第1层完全不看覆盖关系：窗口内也照画高清，谁盖住谁由第2层
 				// window_restore_pixels() 决定。逐格守卫只用来挡住底图之外
 				// 的杂物（指针等），不再拿它决定窗口区域画不画。
-				++considered;
 				// 已画出高清立绘的六固定头像框本体由第2层覆盖：第1层在这里不再
 				// 做逐格颜色类判定，直接照底图换高清（立绘随后盖在上面）。
 				if (!in_painted_portrait_body(sx, sy)) {
@@ -10808,8 +10679,19 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					const bool map_belongs =
 					        belongs(cls[x], srow[x] & 0x00ffffffu,
 					                run_row[x], lrow[x] & 0x00ffffffu);
-					if (map_belongs && sx >= 0 && sx < VgaWidth &&
-					    sy >= 0 && sy < VgaHeight) {
+					// 窗口内的像素一律不登记：窗口是游戏自己画上去的内容，谁盖住
+					// 谁由第2层 window_restore_pixels() 决定。对话框纸色、菜单底色
+					// 常常正好等于底图的某个颜色类，若在这里登记成"底图本身"，
+					// 第1层的右侧主面板就会从对话框里透出来（穿透）。窗口内与参考
+					// 逐像素相同的格子本来就由 window_restore 的相等判定保留高清，
+					// 不需要这里再标一次。
+					const bool in_profile_dialog =
+					        profile_dialog_on_screen && sx >= profile_x0 &&
+					        sx < profile_x1 && sy >= profile_y0 &&
+					        sy < profile_y1;
+					if (map_belongs && !in_registered_window &&
+					    !in_profile_dialog && sx >= 0 &&
+					    sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
 						frame_map_keep[static_cast<size_t>(sy) * VgaWidth +
 						               sx] = 1;
 					}
@@ -10833,23 +10715,10 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 						const auto color = srow[x] & 0x00ffffffu;
 						if (!(in_portrait_frame_ring(sx, sy) &&
 						      !is_overlay_color(color))) {
-							if (tally != nullptr) {
-								++tally->guard;
-							}
-							++guarded;
-							if (in_window) {
-								++win_guard;
-							}
 							continue;
 						}
 					}
 				}
-			}
-			if (tally != nullptr) {
-				++tally->ok;
-			}
-			if (in_window && !claimed) {
-				++win_drawn;
 			}
 			const auto* tile = hrow + x * HdScale;
 			auto* block      = drow + x * HdScale;
@@ -10865,124 +10734,7 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					}
 				}
 			}
-			// 记下这一格真的画了高清：窗口恢复靠它跳过已换成高清的区域。
-			if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
-				hd_art_mask[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
-			}
 		}
-	}
-	// 结构匹配的落点：keep 是"不属于参考图任何可信类"（对话框、面板、头像、
-	// 指针）而被保留为游戏像素的格子占比；trusted 是当前帧真正建立起可靠
-	// "参考类 → 当前色"对应关系的类数。两者一起看就能判断底图是否还在。
-	{
-		static int logged_key = -1;
-		const int keep_percent =
-		        considered == 0 ? 0 : guarded * 100 / considered;
-		int trusted = 0;
-		for (auto c = 0; c < class_count; ++c) {
-			if (class_trusted[c]) {
-				++trusted;
-			}
-		}
-		if (keep_percent != logged_key || composite_count % 120 == 0) {
-			logged_key = keep_percent;
-			diag("FRAMEMATCH %s cls=%d trusted=%d ovl=%d keep=%d%% considered=%d fit=%d gain=%.2f/%.2f/%.2f off=%.0f/%.0f/%.0f frame=%u",
-			     art.name.c_str(), class_count, trusted, overlay_count,
-			     keep_percent,
-			     considered, fit_identity ? 1 : 0, fit[0].gain, fit[1].gain,
-			     fit[2].gain, fit[0].offset, fit[1].offset, fit[2].offset,
-			     static_cast<unsigned>(composite_count));
-		}
-	}
-	// 窗口矩形内的换高清情况：矩形里大面积没换高清就是残余低清的直接来源，
-	// 这里把原因拆开（素材透明 / 逐格守卫拒绝 / 已换高清）打出来。
-	if (win_cells > 0) {
-		static int logged_key = -1;
-		const int key = win_drawn * 10 + win_guard + win_opaque % 7;
-		if (key != logged_key || composite_count % 60 == 0) {
-			logged_key = key;
-			diag("WINTALLY cells=%d drawn=%d guard=%d opaque=%d frame=%u",
-			     win_cells, win_drawn, win_guard, win_opaque,
-			     static_cast<unsigned>(composite_count));
-		}
-	}
-	// 面板覆盖率：数值一变就打一行（静态画面不会有新帧，定期打点等于不打），
-	// 另外每 60 个合成帧补一行做节拍。
-	if (art.name == "port") {
-		static int logged_key = -1;
-		const int key = (scene_in_building ? 1000000 : 0) +
-		                left_tally.ok * 10 + right_tally.ok +
-		                left_tally.window + right_tally.window * 3;
-		if (key != logged_key || composite_count % 60 == 0) {
-			logged_key = key;
-			diag("PANELCOV building=%d L cand=%d ok=%d win=%d | R cand=%d ok=%d win=%d | windows=%u rects kept=%d skipped=%d ptr=%d,%d has=%d frame=%u",
-			     scene_in_building ? 1 : 0, left_tally.candidate,
-			     left_tally.ok, left_tally.window, right_tally.candidate,
-			     right_tally.ok, right_tally.window,
-			     static_cast<unsigned>(window_rect_count), rect_kept,
-			     rect_skipped, static_cast<int>(pointer.x),
-			     static_cast<int>(pointer.y), pointer.available ? 1 : 0,
-			     static_cast<unsigned>(composite_count));
-		}
-	}
-	// 诊断：把当前整屏存成 PPM，供离线比对参考图，找出建筑内面板到底
-	// 哪里的颜色对不上。港口每 240 帧覆盖写一次，建筑内每 120 帧一次。
-	if (art.name == "port") {
-		const bool want_dump =
-		        scene_in_building ? (composite_count % 120 == 0)
-		                          : (composite_count % 240 == 0);
-		if (want_dump) {
-			const char* path = scene_in_building ? "sea2-hd-frame-building.ppm"
-			                                     : "sea2-hd-frame-port.ppm";
-			if (auto* out = std::fopen(path, "wb")) {
-				std::fprintf(out, "P6\n%d %d\n255\n", width, height);
-				for (int y = 0; y < height; ++y) {
-					const auto* row = row_at(y);
-					for (int x = 0; x < width; ++x) {
-						const auto c = row[x];
-						const uint8_t rgb[3] = {
-						        static_cast<uint8_t>((c >> 16) & 0xff),
-						        static_cast<uint8_t>((c >> 8) & 0xff),
-						        static_cast<uint8_t>(c & 0xff)};
-						std::fwrite(rgb, 1, 3, out);
-					}
-				}
-				std::fclose(out);
-				diag("FRAMEDUMP %s building=%d frame=%u", path,
-				     scene_in_building ? 1 : 0,
-				     static_cast<unsigned>(composite_count));
-			}
-		}
-	}
-	// 新游戏底图：同时导出实机画面与"参考图按当前亮度变换后的预测"。两者
-	// 若构图一致，说明只是拟合偏了；若构图不同，说明屏幕上的画面根本不是
-	// 这张参考图，任何亮度变换都无从谈起。
-	if (art.folder == "NEWGAME" && composite_count % 120 == 0) {
-		const auto dump_ppm = [&](const char* path, const bool predict) {
-			auto* out = std::fopen(path, "wb");
-			if (!out) {
-				return;
-			}
-			std::fprintf(out, "P6\n%d %d\n255\n", width, height);
-			for (int y = 0; y < height; ++y) {
-				const auto* row = row_at(y);
-				const auto* lrow =
-				        art.low.data() + static_cast<size_t>(y) * width;
-				for (int x = 0; x < width; ++x) {
-					const auto c = predict ? modulate(lrow[x]) : row[x];
-					const uint8_t rgb[3] = {
-					        static_cast<uint8_t>((c >> 16) & 0xff),
-					        static_cast<uint8_t>((c >> 8) & 0xff),
-					        static_cast<uint8_t>(c & 0xff)};
-					std::fwrite(rgb, 1, 3, out);
-				}
-			}
-			std::fclose(out);
-		};
-		dump_ppm("sea2-hd-frame-newgame.ppm", false);
-		dump_ppm("sea2-hd-predict-newgame.ppm", true);
-		diag("FRAMEDUMP newgame frame=%u",
-		     static_cast<unsigned>(composite_count));
 	}
 }
 
@@ -10994,6 +10746,13 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 // 4 倍高清版本。指针、光标或其他重绘盖住的小块会自然保留游戏原样。
 //
 // 目录约定：
+#pragma endregion
+
+// ============================================================================
+// 模块 9 · 船图与主菜单 / 新游戏
+// 船图载入与槽位绘制、主菜单文字匹配、新游戏/港口/海面底图绘制。
+// ============================================================================
+#pragma region Module 9 - Ships, main menu and new game
 //   assets/original/SHIPS/<名字>.png   游戏原始分辨率 128x96
 //   assets/hd/SHIPS/<名字>.png         4 倍 512x384，可带 alpha（alpha 低于
 //                                      50% 的像素不替换）
@@ -11138,7 +10897,10 @@ void draw_ship_at_slot(const ShipArt& art, const ShipSlot& slot,
 		return difference > ShipPictureTolerance;
 	};
 
-	int match = 0;
+	const int total  = ShipPictureWidth * ShipPictureHeight;
+	const int needed = (total * ShipPictureMinMatchPercent + 99) / 100;
+	int match     = 0;
+	int processed = 0;
 	for (int y = 0; y < ShipPictureHeight; ++y) {
 		const auto* srow =
 		        sbase + static_cast<size_t>(y) * source_width;
@@ -11148,11 +10910,24 @@ void draw_ship_at_slot(const ShipArt& art, const ShipSlot& slot,
 			if (!differs(srow[x], lrow[x])) {
 				++match;
 			}
+			++processed;
+			// 已经达到门槛：后面怎么比都不影响"命中"这个结论，计数到此为止，
+			// 逐像素的绘制判定会在下一段自己重算。
+			if (match >= needed) {
+				break;
+			}
+			// 剩下的像素即使全部命中也凑不够门槛：这张图不可能命中，提前退出。
+			// 港口稳态下二十多张船图逐帧核对两个槽位，绝大多数在前一两行出局。
+			if (match + (total - processed) < needed) {
+				return;
+			}
+		}
+		if (match >= needed) {
+			break;
 		}
 	}
 
-	const int total = ShipPictureWidth * ShipPictureHeight;
-	if (match * 100 < total * ShipPictureMinMatchPercent) {
+	if (match < needed) {
 		return;
 	}
 
@@ -11299,6 +11074,13 @@ void draw_sea_picture(const uint32_t* source, const int source_width,
 
 // 建筑里打开人物情报、菜单之类的面板时，面板窗口会整块压住内景那一小块。
 // 这时内景当然认不出来，但人并没有离开建筑；不能把它算成 miss。
+#pragma endregion
+
+// ============================================================================
+// 模块 10 · 内景画面、graph 素材与是否框
+// 内景图绘制、graph 锚点匹配与绘制、是/否选择框检测与绘制。
+// ============================================================================
+#pragma region Module 10 - Interior, graph art and yes/no box
 bool window_covers_scene_probe()
 {
 	for (size_t i = 0; i < window_rect_count; ++i) {
@@ -11313,6 +11095,29 @@ bool window_covers_scene_probe()
 	return false;
 }
 
+// 内景探测矩形（(104,56) 136x112）这一帧是否被重新画过。港口稳态下进入
+// 建筑不一定伴随整屏黑屏，场景探针不会重启；用它给内景识别补一个触发点。
+bool scene_probe_rect_changed(const uint32_t* source, const int source_width)
+{
+	static std::array<uint32_t, SceneProbeWidth * SceneProbeHeight> previous = {};
+	static bool valid = false;
+	bool changed      = !valid;
+	valid             = true;
+	for (int y = 0; y < SceneProbeHeight; ++y) {
+		const auto* srow =
+		        source + static_cast<size_t>(SceneProbeY + y) * source_width +
+		        SceneProbeX;
+		auto* prow = previous.data() +
+		             static_cast<size_t>(y) * SceneProbeWidth;
+		if (!changed &&
+		    std::memcmp(srow, prow, SceneProbeWidth * sizeof(uint32_t)) != 0) {
+			changed = true;
+		}
+		std::memcpy(prow, srow, SceneProbeWidth * sizeof(uint32_t));
+	}
+	return changed;
+}
+
 void draw_scene_interior_pictures(const uint32_t* source,
                                   const int source_width,
                                   uint32_t* destination,
@@ -11323,7 +11128,10 @@ void draw_scene_interior_pictures(const uint32_t* source,
 	// 一律不认。
 	const bool port_context =
 	        sea2_scene == Sea2Scene::Port ||
-	        (scene_probe_pending && scene_before_black == Sea2Scene::Port);
+	        (scene_probe_pending && scene_before_black == Sea2Scene::Port) ||
+	        // 已经识别为建筑内景：即使整屏被判成 Other（建筑画面没有日期），
+	        // 也要继续按港口子状态绘制内景，不能因为识别期结束就停掉。
+	        scene_in_building;
 	if (!port_context) {
 		return;
 	}
@@ -11332,7 +11140,14 @@ void draw_scene_interior_pictures(const uint32_t* source,
 	// 港口画面中途偶尔也能拼出某张内景，不能借这一帧就换场景。
 	const bool entry_window = scene_probe_pending ||
 	                          building_probe_frames > 0;
-	if (!scene_in_building && !entry_window) {
+	// 港口稳态下（没有黑屏、探针早已结束）进入建筑时，上面的窗口不会打开，
+	// 内景永远不会被识别。此时如果探测矩形这一帧确实被重新画过，就再尝试
+	// 识别一次；识别门槛很严（颜色一一对应 + 覆盖率），地图滚动不会命中。
+	const bool steady_retry =
+	        sea2_scene == Sea2Scene::Port && !entry_window &&
+	        !scene_in_building &&
+	        scene_probe_rect_changed(source, source_width);
+	if (!scene_in_building && !entry_window && !steady_retry) {
 		return;
 	}
 	for (const auto& art : scene_pictures) {
@@ -11357,9 +11172,12 @@ void draw_scene_interior_pictures(const uint32_t* source,
 			scene_in_building     = false;
 			interior_miss_frames  = 0;
 			building_probe_frames = SceneBuildingEnterFrames;
-			diag("SEA2HD: SCENE=Port frame=%u since_black=%u (left building)",
-			     static_cast<unsigned>(composite_count),
-			     static_cast<unsigned>(frames_since_black));
+			// 离开建筑：丢掉建筑内的窗口记录即可让港口底图当帧恢复高清。
+			// 注意只清窗口，不动写入累积 / 候选 / dirty：那些是写追踪的
+			// 现场状态，清掉会让港口框体的基准重建滞后，反而使被对话框
+			// 覆盖的那块底图长期判成"已重画"而一直退回低清。
+			window_rect_count    = 0;
+			window_occludes_valid = false;
 		}
 	}
 	// 识别期不倒数，从港口定案那一刻起才开始数。
@@ -11387,6 +11205,8 @@ constexpr int GraphMatchMinPercent = 60;  // 整图逐像素一致率下限
 constexpr int GraphAnchorMin       = 10;  // 16 个锚点至少要命中几个
 constexpr int GraphSearchStep      = 1;   // 落点可能不在偶数列上
 constexpr int GraphSearchInterval  = 4;   // 未命中时每 4 次绘制调用搜一次
+// 整屏盲搜的固定节拍（约 0.35 秒一次）。真正的触发点是窗口集合变化，见下。
+constexpr int GraphIdleSearchInterval = 24;
 constexpr int GraphLogInterval     = 60;  // 诊断日志的节流间隔
 
 struct GraphArt {
@@ -11404,6 +11224,10 @@ std::vector<GraphArt> graph_arts = {};
 bool graph_arts_attempted        = false;
 // 独立的搜索节拍：合成帧号在静态画面上可能长期不动，不能拿它当计时。
 int graph_search_tick            = 0;
+// 上一次搜索时的窗口集合签名：窗口进出（菜单 / 计算器这类位图窗口最可能
+// 随它出现）会立刻触发一次搜索，其余时间只按盲搜节拍兜底。
+uint64_t graph_search_signature  = 0;
+bool graph_search_signature_valid = false;
 
 void reset_graph_arts()
 {
@@ -11458,7 +11282,6 @@ void preload_graph_arts()
 		// 640x400 的整屏图由 FRAMES 管线负责，这里只处理整块小窗口，
 		// 顺带省掉一大片无意义的搜索成本。
 		if (width * height * 2 > VgaWidth * VgaHeight) {
-			diag("GRAPHSKIP %s %dx%d fullscreen", name.c_str(), width, height);
 			continue;
 		}
 		GraphArt art   = {};
@@ -11481,7 +11304,6 @@ void preload_graph_arts()
 		        width, height, art.high.empty() ? " [no HD]" : "");
 		graph_arts.push_back(std::move(art));
 	}
-	diag("GRAPHLOAD count=%u", static_cast<unsigned>(graph_arts.size()));
 }
 
 bool graph_pixel_close(const uint32_t a, const uint32_t b)
@@ -11570,7 +11392,19 @@ void draw_graph_pictures(const uint32_t* source, const int source_width,
 	}
 
 	++graph_search_tick;
-	const bool search_now = (graph_search_tick % GraphSearchInterval) == 0;
+	// 整屏搜索是全程序最贵的一步：每张未命中的图在每个落点都要比较 16 个
+	// 锚点。港口稳态里二十多张图一张都不在屏上，旧代码每 4 帧就把它们统统
+	// 搜一遍。现在只在窗口集合变化（最可能带出这类位图窗口的时机）时立刻
+	// 搜索，其余时间按更长的固定节拍兜底。
+	const uint64_t window_signature = window_set_hash();
+	const bool windows_changed = !graph_search_signature_valid ||
+	                             window_signature != graph_search_signature;
+	const bool search_now = windows_changed ||
+	                        (graph_search_tick % GraphIdleSearchInterval) == 0;
+	if (search_now) {
+		graph_search_signature       = window_signature;
+		graph_search_signature_valid = true;
+	}
 
 	// 计算器这类整块位图窗口也整块覆盖绘制，箭头像素同样要让出来。
 	const PointerGuard pointer;
@@ -11623,15 +11457,10 @@ void draw_graph_pictures(const uint32_t* source, const int source_width,
 				art.x   = best_x;
 				art.y   = best_y;
 				matched = true;
-				diag("GRAPHMATCH %s x=%d y=%d frame=%u", art.name.c_str(),
-				     art.x, art.y, static_cast<unsigned>(composite_count));
 			} else if (best_hits >= 8 &&
 			           graph_search_tick % GraphLogInterval == 0) {
 				// 锚点命中不少但整图对不上：位置大概对了，差异在颜色或
 				// 局部内容（比如计算器显示区里的实时数字）。
-				diag("GRAPHSCAN %s best=%d x=%d y=%d pct=%d frame=%u",
-				     art.name.c_str(), best_hits, best_x, best_y, percent,
-				     static_cast<unsigned>(composite_count));
 			}
 		}
 		if (!matched) {
@@ -11639,8 +11468,6 @@ void draw_graph_pictures(const uint32_t* source, const int source_width,
 		}
 		if (graph_covered_by_window(art.x, art.y, art.width, art.height)) {
 			if (graph_search_tick % GraphLogInterval == 0) {
-				diag("GRAPHCOVER %s x=%d y=%d frame=%u", art.name.c_str(),
-				     art.x, art.y, static_cast<unsigned>(composite_count));
 			}
 			continue;
 		}
@@ -11705,7 +11532,6 @@ void draw_graph_pictures(const uint32_t* source, const int source_width,
 				}
 			}
 		}
-		mark_hd_art(art.x, art.y, art.width, art.height);
 	}
 }
 
@@ -11843,8 +11669,6 @@ void preload_yesno_art()
 		yesno_arts[state] = std::move(art);
 		yesno_pink_x[state] = pink_x;
 		yesno_pink_y[state] = pink_y;
-		diag("YESNOLOAD %s %dx%d hd=%d", names[state], width, height,
-		     yesno_arts[state].high.empty() ? 0 : 1);
 	}
 }
 
@@ -12049,13 +11873,8 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 			yesno_y     = best_y;
 			yesno_state = best_state;
 			matched     = best_state;
-			diag("YESNOMATCH state=%d x=%d y=%d frame=%u", best_state, best_x,
-			     best_y, static_cast<unsigned>(composite_count));
 		} else if (best_hits >= 8 &&
 		           yesno_search_tick % YesNoLogInterval == 0) {
-			diag("YESNOSCAN best=%d state=%d x=%d y=%d pct=%d frame=%u",
-			     best_hits, best_state, best_x, best_y, percent,
-			     static_cast<unsigned>(composite_count));
 		}
 	}
 	if (matched < 0) {
@@ -12132,6 +11951,13 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 // 这里用上一帧已确认的位置做一次整块核对，核对不过就不占位。核对是局部
 // 比对（一到两张图），比让底层在那块区域逐格跑 belongs() 便宜；位置刚变化
 // 的那一帧最多漏占一次，画面不受影响。
+#pragma endregion
+
+// ============================================================================
+// 模块 11 · 场景合成调度
+// plan_layer_claims 与 draw_scene_pictures：按场景决定各高清层的绘制顺序。
+// ============================================================================
+#pragma region Module 11 - Scene composition dispatch
 void plan_layer_claims(const uint32_t* source, const int source_width)
 {
 	clear_layer_claims();
@@ -12183,8 +12009,6 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 	// 每帧重新判定：内景命中哪张。
 	scene_picture_art = nullptr;
 
-
-
 	// 主菜单已经能由文字独立确认：不再做任何整屏图匹配。菜单文字本身
 	// 由后面的字形管线照常画成高清。
 	if (main_menu_text_matches()) {
@@ -12197,18 +12021,33 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 	if (scene_gate_detect_phase() || sea2_scene == Sea2Scene::Unknown) {
 		draw_scene_interior_pictures(source, source_width, destination,
 		                             destination_stride);
+	} else if (scene_in_building && sea2_scene != Sea2Scene::Port) {
+		// 建筑画面没有日期时整屏会被判成 Other。已经确认在建筑内就继续
+		// 绘制内景（港口框此时不在，只有内景高清需要维护）。
+		draw_scene_interior_pictures(source, source_width, destination,
+		                             destination_stride);
 	} else {
 		switch (sea2_scene) {
-		case Sea2Scene::Port:
+		case Sea2Scene::Port: {
 			// 建筑内是港口的子状态：先内景，再港口框。港口图中央窗口
 			// alpha=0，不会遮住内景。
 			draw_scene_interior_pictures(source, source_width, destination,
 			                             destination_stride);
-			draw_port_picture(source, source_width, destination,
-			                  destination_stride);
+			// 码头（港务人员 / 地图，SCENES/graph-012）的菜单重绘方式会
+			// 把港口框体参考弄成"已经含菜单"的画面，随后底层繁体标签就会
+			// 被当作参考内容重新抄回菜单。这个建筑内不叠加港口框体层，
+			// 只保留内景高清和游戏自己绘制的面板；离开后照常恢复港口高清。
+			const bool dock_interior =
+			        scene_picture_art != nullptr &&
+			        scene_picture_art->name == "graph-012";
+			if (!dock_interior) {
+				draw_port_picture(source, source_width, destination,
+				                  destination_stride);
+			}
 			// 计算器属于第3层，必须画在第2层立绘之后（见 SEA2_HD_Composite），
 			// 不在这里画。
 			break;
+		}
 		case Sea2Scene::Sailing:
 			draw_sea_picture(source, source_width, destination,
 			                 destination_stride);
@@ -12232,10 +12071,6 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 		                          scene_in_building;
 		if (building_now != scene_building_reported) {
 			scene_building_reported = building_now;
-			diag("SEA2HD: SCENE=%s frame=%u since_black=%u",
-			     building_now ? "Building" : "Port",
-			     static_cast<unsigned>(composite_count),
-			     static_cast<unsigned>(frames_since_black));
 		}
 	}
 }
@@ -12438,7 +12273,6 @@ void SEA2_HD_TraceKaoEntry(const uint16_t ip)
 		static uint32_t kao48_lines = 0;
 		if (kao48_lines < 240) {
 			++kao48_lines;
-			diag("KAO48 ax=%u bx=%u dx=%u", reg_ax, reg_bx, reg_dx);
 		}
 	}
 
@@ -12499,6 +12333,14 @@ void drop_scene_text_state()
 // 淡出到一半时粗网格的平均亮度就已经很低，可屏幕上还留着没暗完的内容。那时
 // 清记录，原本高清的字会当场退回低清，人眼能看到“闪一下掉高清”。所以要逐
 // 像素确认整屏真的黑了才动手：此时画面本来就是黑的，清掉什么都不会被看到。
+#pragma endregion
+
+// ============================================================================
+// 模块 12 · 窗口识别、候选验收与核验
+// 写追踪矩形提取、块级帧差、形状约束合并、候选验收、create/touch 登记、
+// 样式扫描兜底、逐帧签名核验。窗口识别子系统全部集中在这里。
+// ============================================================================
+#pragma region Module 12 - Window detection, acceptance and verification
 bool screen_is_fully_black(const uint32_t* source, const int source_width,
                            const int source_height)
 {
@@ -12700,14 +12542,107 @@ void window_ring_stats(const uint32_t* source, const int source_width,
 }
 
 void window_merge_candidate(const int x0, const int y0, const int x1,
-                            const int y1)
+                            const int y1,
+                            const WindowBlockMask* block_mask = nullptr)
 {
+	// 本次要并入的掩码。写追踪 / 样式扫描只给矩形，按格子填满；帧差给
+	// 真实的变化块集合，保留 L 形，避免包围盒空洞被当成重叠。
+	WindowBlockMask incoming;
+	if (block_mask != nullptr) {
+		incoming = *block_mask;
+	} else {
+		window_mask_fill_rect(incoming, x0, y0, x1, y1);
+	}
+	// 两块矩形合并是否合理。真正的窗口分多批画完时，各碎片要么同宽
+	// 纵向拼接（x 范围几乎一致），要么同高横向拼接（y 范围几乎一致）。
+	// 若两块在两个方向上都明显撑大，或小矩形几乎整个落在大矩形里且
+	// 尺寸悬殊，多半是把对话框和它背后的面板粘成一块：并集会把恢复区
+	// 扩大到面板本身，主界面跟着退回原图。这种情形保留为两个候选，
+	// 让它们各自验收，恢复阶段再按"是否真的压在框体上"逐块决定。
+	const auto merge_shape_ok = [](const int ax0, const int ay0, const int ax1,
+	                               const int ay1, const int bx0, const int by0,
+	                               const int bx1, const int by1) {
+		const int aw = ax1 - ax0 + 1;
+		const int ah = ay1 - ay0 + 1;
+		const int bw = bx1 - bx0 + 1;
+		const int bh = by1 - by0 + 1;
+		const int uw = std::max(ax1, bx1) - std::min(ax0, bx0) + 1;
+		const int uh = std::max(ay1, by1) - std::min(ay0, by0) + 1;
+		// 两个方向都被明显撑大：不是同一扇窗的碎片。
+		const int grow_x = uw - std::max(aw, bw);
+		const int grow_y = uh - std::max(ah, bh);
+		if (grow_x > std::max(8, std::max(aw, bw) / 4) &&
+		    grow_y > std::max(8, std::max(ah, bh) / 4)) {
+			return false;
+		}
+		// 小矩形几乎完全落在大矩形内部、且两个维度都悬殊：对话框被吞。
+		const int ix0 = std::max(ax0, bx0);
+		const int iy0 = std::max(ay0, by0);
+		const int ix1 = std::min(ax1, bx1);
+		const int iy1 = std::min(ay1, by1);
+		const int inter =
+		        (ix1 >= ix0 && iy1 >= iy0)
+		                ? (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+		                : 0;
+		const int small_area = std::min(aw * ah, bw * bh);
+		if (small_area > 0 && inter * 20 >= small_area * 17) {
+			const int big_w = std::max(aw, bw);
+			const int big_h = std::max(ah, bh);
+			if (big_w * 2 >= std::min(aw, bw) * 3 &&
+			    big_h * 2 >= std::min(ah, bh) * 3) {
+				return false;
+			}
+		}
+		// 合并后不能变成整屏框体，否则候选会糊成一大块。
+		if (uw * 100 >= VgaWidth * WindowMaxScreenPercent &&
+		    uh * 100 >= VgaHeight * WindowMaxScreenPercent) {
+			return false;
+		}
+		return true;
+	};
 	for (auto& candidate : window_candidates) {
 		if (!candidate.used) {
 			continue;
 		}
 		if (x0 <= candidate.x1 && x1 >= candidate.x0 && y0 <= candidate.y1 &&
 		    y1 >= candidate.y0) {
+			// 形状上不像同一扇窗：跳过去找下一个可合并的候选，
+			// 找不到就作为新候选单独验收。
+			if (!merge_shape_ok(candidate.x0, candidate.y0, candidate.x1,
+			                    candidate.y1, x0, y0, x1, y1)) {
+				continue;
+			}
+			// 包围盒相交还要看"真实格子"：L 形 / 分叉候选的包围盒里可能
+			// 一大片是空的，另一块落进空洞只说明矩形相交，不是同一扇窗。
+			const int ix0 = std::max(candidate.x0, x0);
+			const int iy0 = std::max(candidate.y0, y0);
+			const int ix1 = std::min(candidate.x1, x1);
+			const int iy1 = std::min(candidate.y1, y1);
+			if (window_mask_count_in_rect(candidate.mask, ix0, iy0, ix1,
+			                              iy1) == 0 ||
+			    window_mask_count_in_rect(incoming, ix0, iy0, ix1, iy1) ==
+			            0) {
+				sea2_trace_event("MERGE hole %d,%d %dx%d", x0, y0,
+				                 x1 - x0 + 1, y1 - y0 + 1);
+				continue;
+			}
+			// 块级 IoU：尺寸悬殊又重合很少，说明小候选只是贴在大候选
+			// 一角（对话框粘在面板上），不能并。尺寸相近时不卡 IoU——
+			// 同一扇窗分两批画成的两半本来就只有一条边重合。
+			int inter = 0;
+			int uni   = 0;
+			window_mask_overlap(candidate.mask, incoming, inter, uni);
+			const int iou      = uni ? inter * 100 / uni : 0;
+			const int a_blocks = candidate.mask.count();
+			const int b_blocks = incoming.count();
+			const int larger   = std::max(a_blocks, b_blocks);
+			const int smaller  = std::min(a_blocks, b_blocks);
+			if (smaller > 0 && larger >= smaller * 2 &&
+			    iou < WindowMergeIouMinPercent) {
+				sea2_trace_event("MERGE iou=%d %d,%d %dx%d", iou, x0, y0,
+				                 x1 - x0 + 1, y1 - y0 + 1);
+				continue;
+			}
 			const int nx0 = std::min(candidate.x0, x0);
 			const int ny0 = std::min(candidate.y0, y0);
 			const int nx1 = std::max(candidate.x1, x1);
@@ -12718,11 +12653,15 @@ void window_merge_candidate(const int x0, const int y0, const int x1,
 			    nx1 != candidate.x1 || ny1 != candidate.y1) {
 				candidate.resized       = 1;
 				candidate.stable_frames = 0;
+				// 矩形还在长大说明画面尚未定型，之前失败的验收很可能只是
+				// 拍到了中间态；重置重试计数，给后面的画面新的机会。
+				candidate.reject_count = 0;
 			}
 			candidate.x0 = nx0;
 			candidate.y0 = ny0;
 			candidate.x1 = nx1;
 			candidate.y1 = ny1;
+			candidate.mask.merge(incoming);
 			// 同一扇窗口可能分几帧画完：取最早的绘制次序与批次，窗口内的
 			// 文字只要是在填充之后 blit 的，order 就一定比它大。
 			candidate.order = std::min(candidate.order, vga_write_order);
@@ -12738,6 +12677,7 @@ void window_merge_candidate(const int x0, const int y0, const int x1,
 			candidate.y0 = y0;
 			candidate.x1 = x1;
 			candidate.y1 = y1;
+			candidate.mask = incoming;
 			candidate.order = vga_write_order;
 			candidate.batch = vga_write_batch;
 			return;
@@ -12757,13 +12697,21 @@ void window_merge_candidate(const int x0, const int y0, const int x1,
 	candidate.y0    = y0;
 	candidate.x1    = x1;
 	candidate.y1    = y1;
+	candidate.mask  = incoming;
 	candidate.order = vga_write_order;
 	candidate.batch = vga_write_batch;
 }
 
 // 把累积的写入位图切成"同宽、连续多行"的矩形。只有一行的填充（文字行）会
 // 因为高度不足被丢掉。
-int window_extract_write_rects(const uint8_t* planes)
+WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
+                                       const uint32_t* source,
+                                       const int source_width,
+                                       const int source_height);
+
+int window_extract_write_rects(const uint8_t* planes, const uint32_t* source,
+                               const int source_width,
+                               const int source_height)
 {
 	struct Span {
 		int x0;
@@ -12774,9 +12722,17 @@ int window_extract_write_rects(const uint8_t* planes)
 	std::array<Span, 32> open = {};
 	size_t open_count = 0;
 	int extracted     = 0;
-	int dropped       = 0;
 
-	const auto close_span = [&](const Span& span) {
+	// 只由上下两条长横线围成的"空心"矩形：对话框纸面若与下面的面板同色，
+	// 游戏不会再整块刷一遍纸，累积图里只有上/下边框是整行全平面写入，中间
+	// 没有可连成片的行，窗口识别会从起点失败，面板高清就透进对话框。把被
+	// 尺寸门槛刷掉的横线（多半就是边框）记下来，等对面那条横线出现时再合成
+	// 一个矩形候选。相邻列表行的分隔线偶发配对也会被后面的纸色/边框判定刷掉。
+	std::array<Span, 48> border_spans = {};
+	size_t border_span_count = 0;
+
+	// 返回 true 表示这根 span 太小、没有成为候选（可能是空心窗口的一条边框）。
+	const auto close_span = [&](const Span& span) -> bool {
 		const int px0 = span.x0 * 8;
 		const int px1 = (span.x1 + 1) * 8 - 1;
 		const int py0 = span.y0;
@@ -12786,93 +12742,50 @@ int window_extract_write_rects(const uint8_t* planes)
 		if (sw >= WindowMinWidthPx && sh >= WindowMinHeightPx) {
 			++extracted;
 			window_merge_candidate(px0, py0, px1, py1);
-			return;
+			return false;
 		}
-		// 诊断：被尺寸门槛刷掉的 span。属性面板若只是一些"又宽又矮"的横条
-		// 或"又高又窄"的竖条，就会在这里被丢掉，窗口识别从起点失败。
-		if (sw >= WindowMinWidthPx || sh >= WindowMinHeightPx) {
-			++dropped;
-			if (dropped <= 4) {
-				diag("WINSPANDROP x=%d y=%d w=%d h=%d frame=%u", px0, py0, sw,
-				     sh, static_cast<unsigned>(composite_count));
-			}
+		return true;
+	};
+	const auto remember_border = [&](const Span& span) {
+		if (border_span_count < border_spans.size()) {
+			border_spans[border_span_count++] = span;
 		}
 	};
-
-	// 诊断：先把这一批写入的整体形状统计出来。属性面板这类界面若连一整行
-	// 48 像素的连续填充都凑不出来，或者只是零星写了几个平面，窗口识别在
-	// 起点就失败了，后面一条 WINCAND 都不会出现。
-	struct WriteProbe {
-		int rows          = 0;
-		int long_rows     = 0;
-		int short_rows    = 0;
-		int full_bytes    = 0;
-		int partial_bytes = 0;
-		int max_run       = 0;
-		int x0            = VgaWidth;
-		int y0            = VgaHeight;
-		int x1            = -1;
-		int y1            = -1;
-	};
-	WriteProbe probe = {};
-	for (int row = 0; row < WindowWriteRows; ++row) {
-		const int base = row * WindowWriteColumns;
-		int any        = 0;
-		int longest    = 0;
-		int run        = 0;
-		for (int col = 0; col < WindowWriteColumns; ++col) {
-			const auto mask = planes[base + col];
-			if (mask == 0) {
-				run = 0;
+	// 当前这行横线若能与之前记下的某条横线配成上下边框，就补出一个矩形候选。
+	const auto try_hollow_border = [&](const Span& run) -> bool {
+		const int rw = run.x1 - run.x0 + 1;
+		if (rw * 8 < WindowMinWidthPx) {
+			return false;
+		}
+		for (size_t i = 0; i < border_span_count; ++i) {
+			const auto& top = border_spans[i];
+			const int tw    = top.x1 - top.x0 + 1;
+			if (tw * 8 < WindowMinWidthPx) {
 				continue;
 			}
-			++any;
-			if (mask == 0x0f) {
-				++probe.full_bytes;
-				++run;
-				longest = std::max(longest, run);
-			} else {
-				++probe.partial_bytes;
-				run = 0;
+			const int gap = run.y0 - top.y1;
+			if (gap < WindowMinHeightPx || gap > 420) {
+				continue;
 			}
-			const int px0 = col * 8;
-			probe.x0      = std::min(probe.x0, px0);
-			probe.x1      = std::max(probe.x1, px0 + 7);
+			if (std::abs(rw - tw) > WindowSpanWidthSlackBytes) {
+				continue;
+			}
+			const int overlap =
+			        std::min(run.x1, top.x1) - std::max(run.x0, top.x0) + 1;
+			if (overlap <= 0 ||
+			    overlap * 100 < std::min(rw, tw) * WindowSpanOverlapPercent) {
+				continue;
+			}
+			const int px0 = std::min(run.x0, top.x0) * 8;
+			const int px1 = (std::max(run.x1, top.x1) + 1) * 8 - 1;
+			++extracted;
+			window_merge_candidate(px0, top.y0, px1, run.y1);
+			// 用过就作废，避免同一对边框反复生成候选。
+			border_spans[i] = border_spans[--border_span_count];
+			return true;
 		}
-		if (any == 0) {
-			continue;
-		}
-		++probe.rows;
-		probe.y0      = std::min(probe.y0, row);
-		probe.y1      = std::max(probe.y1, row);
-		probe.max_run = std::max(probe.max_run, longest);
-		if (longest >= WindowFillRunBytes) {
-			++probe.long_rows;
-		} else {
-			++probe.short_rows;
-		}
-	}
-	static uint64_t probe_last_key   = 0;
-	static uint32_t probe_last_frame = 0;
-	const uint64_t probe_key =
-	        (static_cast<uint64_t>(probe.rows) << 56) ^
-	        (static_cast<uint64_t>(probe.long_rows) << 48) ^
-	        (static_cast<uint64_t>(probe.full_bytes) << 32) ^
-	        (static_cast<uint64_t>(probe.partial_bytes) << 20) ^
-	        (static_cast<uint64_t>(probe.max_run) << 12) ^
-	        (static_cast<uint64_t>(probe.x0 >> 3) << 30) ^
-	        (static_cast<uint64_t>(probe.y0) << 18) ^
-	        (static_cast<uint64_t>(probe.x1 >> 3)) ^
-	        static_cast<uint64_t>(probe.y1);
-	if (probe.rows > 0 && probe_key != probe_last_key &&
-	    composite_count - probe_last_frame >= 8) {
-		probe_last_key   = probe_key;
-		probe_last_frame = composite_count;
-		diag("WINPROBE rows=%d long=%d short=%d full=%d part=%d maxrun=%d box=%d,%d-%d,%d frame=%u",
-		     probe.rows, probe.long_rows, probe.short_rows, probe.full_bytes,
-		     probe.partial_bytes, probe.max_run, probe.x0, probe.y0, probe.x1,
-		     probe.y1, static_cast<unsigned>(composite_count));
-	}
+		return false;
+	};
 
 	for (int row = 0; row < WindowWriteRows; ++row) {
 		struct Run {
@@ -12935,27 +12848,157 @@ int window_extract_write_rects(const uint8_t* planes)
 				break;
 			}
 			if (!extended) {
-				close_span(open[i]);
+				if (close_span(open[i])) {
+					remember_border(open[i]);
+				}
 			}
 		}
 		for (size_t j = 0; j < run_count; ++j) {
-			if (!used[j] && next_count < next.size()) {
-				next[next_count++] = {runs[j].x0, runs[j].x1, row, row};
+			if (used[j]) {
+				continue;
+			}
+			const Span run = {runs[j].x0, runs[j].x1, row, row};
+			// 这根横线也许正是某块"空心"窗口的下边框：与之前记下的上边框
+			// 配对，直接把整块矩形补成候选。
+			if (try_hollow_border(run)) {
+				continue;
+			}
+			if (next_count < next.size()) {
+				next[next_count++] = run;
 			}
 		}
 		open       = next;
 		open_count = next_count;
 	}
 	for (size_t i = 0; i < open_count; ++i) {
-		close_span(open[i]);
+		if (close_span(open[i])) {
+			remember_border(open[i]);
+		}
 	}
-	// 一批写入切出了几个矩形。侧边菜单 / 建筑菜单如果这里就是 0，说明它的
-	// 写入没有形成"连续整行填充"，窗口识别根本无从谈起。
-	static int logged_extracted = -1;
-	if (extracted != logged_extracted) {
-		logged_extracted = extracted;
-		diag("WINRECTS rects=%d frame=%u", extracted,
-		     static_cast<unsigned>(composite_count));
+
+	// ---- 竖向边框：四条边围成一个窗口 ----
+	// 上面的水平扫描只认整行填充，左右两条竖边每行只有 1~2 字节，永远
+	// 凑不出 6 字节的水平 run；纸面又与相邻面板同色时，整行填充会连成
+	// 一片，把对话框和面板并成一个过宽的矩形。这里逐列扫描，把连续多行
+	// 都是整平面写入的列段找出来当竖边，再让左右两条竖边配对，最后要求
+	// 上下也有横线把它们连起来——四条边围出的矩形才是窗口。
+	struct VSpan {
+		int col;
+		int row0;
+		int row1;
+	};
+	constexpr int VerticalRunMinRows = 32;
+	std::array<VSpan, 96> vspans      = {};
+	size_t vspan_count                = 0;
+	const auto written_at             = [&](const int col, const int row) {
+        if (col < 0 || col >= WindowWriteColumns || row < 0 ||
+            row >= WindowWriteRows) {
+            return false;
+        }
+        return planes[row * WindowWriteColumns + col] == 0x0f;
+	};
+	for (int col = 0; col < WindowWriteColumns; ++col) {
+		int row = 0;
+		while (row < WindowWriteRows) {
+			if (!written_at(col, row)) {
+				++row;
+				continue;
+			}
+			const int start = row;
+			while (row < WindowWriteRows && written_at(col, row)) {
+				++row;
+			}
+			if (row - start < VerticalRunMinRows ||
+			    vspan_count >= vspans.size()) {
+				continue;
+			}
+			// 纸面内部的列左右邻列也整段被写过，它不是边框。按整段统计，
+			// 只有两侧都超过八成行被写才跳过；贴面板的那条右边框往往只有
+			// 一侧被整段覆盖，这样能留下来配对。
+			const int span_rows = row - start;
+			int left_written    = 0;
+			int right_written   = 0;
+			for (int r = start; r < row; ++r) {
+				left_written += written_at(col - 1, r) ? 1 : 0;
+				right_written += written_at(col + 1, r) ? 1 : 0;
+			}
+			if (left_written * 5 >= span_rows * 4 &&
+			    right_written * 5 >= span_rows * 4) {
+				continue;
+			}
+			vspans[vspan_count++] = {col, start, row - 1};
+		}
+	}
+	// 一行在 [c0, c1] 范围内至少三分之一被写过，才算上下横线把它们连起来。
+	const auto row_bridges = [&](const int row, const int c0, const int c1) {
+		if (row < 0 || row >= WindowWriteRows || c1 <= c0) {
+			return false;
+		}
+		int written = 0;
+		for (int c = c0; c <= c1; ++c) {
+			if (written_at(c, row)) {
+				++written;
+			}
+		}
+		return written * 3 >= c1 - c0 + 1;
+	};
+	for (size_t i = 0; i < vspan_count; ++i) {
+		for (size_t j = i + 1; j < vspan_count; ++j) {
+			const auto& left  = vspans[i];
+			const auto& right = vspans[j];
+			if (right.col <= left.col) {
+				continue;
+			}
+			const int px0   = left.col * 8;
+			const int px1   = (right.col + 1) * 8 - 1;
+			const int width = px1 - px0 + 1;
+			if (width < WindowMinWidthPx) {
+				continue;
+			}
+			const int top    = std::max(left.row0, right.row0);
+			const int bottom = std::min(left.row1, right.row1);
+			const int height = bottom - top + 1;
+			if (height < WindowMinHeightPx) {
+				continue;
+			}
+			// 两条竖边高度要基本一致，否则多半是两段无关的图。
+			const int h_left  = left.row1 - left.row0 + 1;
+			const int h_right = right.row1 - right.row0 + 1;
+			if (std::abs(h_left - h_right) * 10 >
+			    std::max(h_left, h_right)) {
+				continue;
+			}
+			// 上下横线都要存在，四条边才闭合。允许横线落在竖线端点外一行。
+			const bool top_edge = row_bridges(top, left.col, right.col) ||
+			                      row_bridges(top - 1, left.col, right.col);
+			const bool bottom_edge =
+			        row_bridges(bottom, left.col, right.col) ||
+			        row_bridges(bottom + 1, left.col, right.col);
+			if (!top_edge || !bottom_edge) {
+				continue;
+			}
+			// 整屏框体重绘不在这里当窗口，交给 finalize 的整屏判定。
+			if (width * 100 >= VgaWidth * WindowMaxScreenPercent &&
+			    height * 100 >= VgaHeight * WindowMaxScreenPercent) {
+				continue;
+			}
+			++extracted;
+			// 竖边围出的矩形直接验收，不再参与 AABB 合并：否则它会和
+			// 水平扫描出的内景/面板并成一个大矩形，被整屏框体判定吞掉。
+			WindowCandidate direct = {};
+			direct.x0    = px0;
+			direct.y0    = top;
+			direct.x1    = px1;
+			direct.y1    = bottom;
+			// 掩码必须填：否则形状匹配拿到空掩码，IoU 恒为 0，这条判据
+			// 对竖边矩形完全失效。
+			window_mask_fill_rect(direct.mask, px0, top, px1, bottom);
+			direct.order = vga_write_order;
+			direct.batch = vga_write_batch;
+			direct.used  = true;
+			window_finalize_candidate(direct, source, source_width,
+			                          source_height);
+		}
 	}
 	return extracted;
 }
@@ -12984,6 +13027,7 @@ void window_register(const int x, const int y, const int width,
 			break;
 		}
 	}
+	const bool existing = (target != nullptr);
 	if (!target) {
 		if (window_rect_count < MaxWindows) {
 			target = &window_rects[window_rect_count++];
@@ -12997,9 +13041,21 @@ void window_register(const int x, const int y, const int width,
 			}
 			target = &window_rects[oldest];
 		}
-		diag("WINADD x=%d y=%d w=%d h=%d paper=%06X frame=%u",
-		     x, y, width, height, static_cast<unsigned>(paper),
-		     composite_count);
+	}
+	// 同一扇窗口被再次识别（矩形基本没变）：只刷新绘制次序，不再重采
+	// 签名、也不清零失配计数。以前每次登记都拿当前帧重采签名，
+	// window_verify 就等于"拿当前帧和当前帧比"，被误登记的窗口永远
+	// 不会消失。这里把"首次创建 / 矩形明显变化"与"原样重复登记"分开，
+	// 后者交给 window_verify 用原有签名持续核对，真的关了才会被丢弃。
+	if (existing && std::abs(target->x - x) <= 2 &&
+	    std::abs(target->y - y) <= 2 &&
+	    std::abs(target->width - width) <= 4 &&
+	    std::abs(target->height - height) <= 4) {
+		target->order = std::min(target->order, order);
+		target->batch = std::min(target->batch, batch);
+		sea2_trace_event("REGISTER touch %d,%d %dx%d order=%u", x, y, width,
+		                 height, order);
+		return;
 	}
 	target->x       = x;
 	target->y       = y;
@@ -13010,8 +13066,15 @@ void window_register(const int x, const int y, const int width,
 	// 之后 blit 的文字/数字 order 更大（在窗口之上），之前画的则更小。
 	target->order   = order;
 	target->batch   = batch;
-	target->lost_frames   = 0;
+	// 只有新建窗口才清零失配计数。矩形小幅抖动（resize）不清零，否则
+	// 误登记的块每帧重采签名，window_verify 永远删不掉它。
+	if (!existing) {
+		target->lost_frames = 0;
+	}
 	target->hidden_frames = 0;
+	sea2_trace_event("REGISTER %s %d,%d %dx%d order=%u batch=%u",
+	                 existing ? "resize" : "create", x, y, width, height,
+	                 order, batch);
 	uint16_t pointer_x = 0;
 	uint16_t pointer_y = 0;
 	const bool has_pointer = MOUSEDOS_GetCursorPosition(pointer_x, pointer_y);
@@ -13033,9 +13096,110 @@ void window_register(const int x, const int y, const int width,
 	target->signature_valid = true;
 }
 
-void window_finalize_candidate(const WindowCandidate& candidate,
-                               const uint32_t* source, const int source_width,
-                               const int source_height)
+// 形状匹配（块级）：逐 8x8 块比对"像素与右 / 下邻居是否相等"的关系位，
+// 不看具体颜色。海水的波光、淡入淡出只改颜色，关系位不变；真正覆盖上去
+// 的对话框会带来新的文字 / 边框结构。每块统计后得到"仍然像底图"的块集合，
+// 再与候选自己的覆盖掩码算 IoU：候选大部分块都还像底图，就判定它是底图。
+bool window_shape_matches_reference(const WindowCandidate& candidate,
+                                    const uint32_t* source,
+                                    const int source_width,
+                                    const int source_height)
+{
+	const int x_begin = std::max(candidate.x0, 0);
+	const int y_begin = std::max(candidate.y0, 0);
+	const int x_end   = std::min(candidate.x1 + 1, source_width - 1);
+	const int y_end   = std::min(candidate.y1 + 1, source_height - 1);
+	if (x_end <= x_begin || y_end <= y_begin) {
+		return false;
+	}
+	int samples    = 0;
+	int structured = 0;
+	WindowBlockMask background;
+	const int bx0 = x_begin / FrameDiffBlock;
+	const int bx1 = x_end / FrameDiffBlock;
+	const int by0 = y_begin / FrameDiffBlock;
+	const int by1 = y_end / FrameDiffBlock;
+	for (int by = by0; by <= by1; ++by) {
+		for (int bx = bx0; bx <= bx1; ++bx) {
+			const int sy_begin = std::max(by * FrameDiffBlock, y_begin);
+			const int sy_end   = std::min((by + 1) * FrameDiffBlock, y_end);
+			const int sx_begin = std::max(bx * FrameDiffBlock, x_begin);
+			const int sx_end   = std::min((bx + 1) * FrameDiffBlock, x_end);
+			int block_samples    = 0;
+			int block_matches    = 0;
+			int block_structured = 0;
+			for (int sy = sy_begin; sy < sy_end; sy += 2) {
+				const auto* src =
+				        source + static_cast<size_t>(sy) * source_width;
+				const auto* src_down =
+				        source + static_cast<size_t>(sy + 1) * source_width;
+				const auto* ref = &frame_reference_low[
+				        static_cast<size_t>(sy) * VgaWidth];
+				const auto* ref_down = &frame_reference_low[
+				        static_cast<size_t>(sy + 1) * VgaWidth];
+				const auto* valid = &frame_reference_valid[
+				        static_cast<size_t>(sy) * VgaWidth];
+				const auto* valid_down = &frame_reference_valid[
+				        static_cast<size_t>(sy + 1) * VgaWidth];
+				for (int sx = sx_begin; sx < sx_end; sx += 2) {
+					if (sx + 1 >= source_width) {
+						break;
+					}
+					if (valid[sx] == 0 || valid[sx + 1] == 0 ||
+					    valid_down[sx] == 0) {
+						continue;
+					}
+					const uint32_t s0 = src[sx] & 0x00ffffffu;
+					const bool src_h  = s0 == (src[sx + 1] & 0x00ffffffu);
+					const bool src_v  = s0 == (src_down[sx] & 0x00ffffffu);
+					const uint32_t r0 = ref[sx] & 0x00ffffffu;
+					const bool ref_h  = r0 == (ref[sx + 1] & 0x00ffffffu);
+					const bool ref_v  = r0 == (ref_down[sx] & 0x00ffffffu);
+					++block_samples;
+					if (!ref_h || !ref_v) {
+						++block_structured;
+					}
+					if (src_h == ref_h && src_v == ref_v) {
+						++block_matches;
+					}
+				}
+			}
+			samples += block_samples;
+			structured += block_structured;
+			// 采样点太少的块（落在候选边缘）不参与判定。
+			if (block_samples < 4) {
+				continue;
+			}
+			// 底图这块几乎没有结构时，关系位区分不了底图和窗口。
+			if (block_structured * 100 < block_samples * 25) {
+				continue;
+			}
+			if (block_matches * 100 >=
+			    block_samples * WindowShapeBlockMatchPercent) {
+				background.set(by * FrameDiffCols + bx);
+			}
+		}
+	}
+	// 样本太少，或参考本身几乎没有结构（大片纯色）时关系位无法区分
+	// 底图和窗口，保守起见不启用这条判据。
+	if (samples < 256 || structured * 100 < samples * 5) {
+		return false;
+	}
+	int inter = 0;
+	int uni   = 0;
+	window_mask_overlap(candidate.mask, background, inter, uni);
+	const int iou = uni ? inter * 100 / uni : 0;
+	sea2_trace_event("SHAPE %d,%d %dx%d iou=%d bg=%d/%d", candidate.x0,
+	                 candidate.y0, candidate.x1 - candidate.x0 + 1,
+	                 candidate.y1 - candidate.y0 + 1, iou,
+	                 background.count(), candidate.mask.count());
+	return iou >= WindowShapeIouMinPercent;
+}
+
+WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
+                                       const uint32_t* source,
+                                       const int source_width,
+                                       const int source_height)
 {
 	const int x = candidate.x0;
 	const int y = candidate.y0;
@@ -13043,18 +13207,43 @@ void window_finalize_candidate(const WindowCandidate& candidate,
 	const int height = candidate.y1 - candidate.y0 + 1;
 	if (width < WindowMinWidthPx || height < WindowMinHeightPx ||
 	    width * height < WindowMinAreaPx) {
-		return;
+		// 候选可能还会在后续写入里继续长大，先给它重试机会。
+		return WindowAccept::Retry;
+	}
+	// 新游戏角色资料框（ProfileDialog*）有自己的合成通路：它用横向带状擦除
+	// 开合，写追踪 / 样式扫描会把这个动画的每个中间态都当成一扇新窗口。登记
+	// 之后 window_restore_pixels 会把整片区域退回 4 倍原始像素，于是展开过程、
+	// 展开结束后、关闭后都残留错误窗口。这块区域只由专用通路负责，通用窗口
+	// 识别直接放弃。关闭时纸面会先掉到阈值以下，所以用 paint_frame 再兜一段。
+	const bool profile_active =
+	        portrait_scene_active || profile_dialog_paper_on_screen ||
+	        (profile_dialog_paint_frame != 0 &&
+	         composite_count - profile_dialog_paint_frame <= 24);
+	if (profile_active &&
+	    inside_profile_outer_rect(x + width / 2, y + height / 2)) {
+		sea2_trace_event("REJECT profile %d,%d %dx%d", x, y, width, height);
+		return WindowAccept::Reject;
 	}
 	// 角色选择界面的头像装饰框（含右/下阴影）不是窗口，而是底图的一部分。
 	// 悬停 / 点击头像时游戏会重画这一圈，写追踪会把它当窗口；一旦登记，
 	// 窗口恢复就会把高清底图的边框改回 4 倍原始像素，头像外围出现低清圈。
 	if (rect_is_portrait_frame(x, y, width, height)) {
-		diag("WINSKIP x=%d y=%d w=%d h=%d why=portrait frame=%u", x, y,
-		     width, height, static_cast<unsigned>(composite_count));
-		return;
+		return WindowAccept::Reject;
 	}
-	if (width * 100 >= source_width * WindowMaxScreenPercent &&
-	    height * 100 >= source_height * WindowMaxScreenPercent) {
+	// 建筑内从主画面左缘开始的整幅横向重绘不是对话框。写追踪在内景
+	// 逐带上色时会登记出 504x89、472x52、384x320 等长条；它们会伸进
+	// 右侧面板，使旅馆主界面跟着退回原图。真正的右侧菜单不会从 x=96
+	// 开始，也不会横跨整个内容区。
+	if (scene_in_building && x <= 96 && width >= 384) {
+		return WindowAccept::Reject;
+	}
+	// 判定"整屏框体重绘"必须真的贴满内容区：左右只留几像素，上下允许
+	// ContentYOffset(40) 的框体边距。旧规则"宽高同时≥60%"会把累积图糊在
+	// 一起的对话框+面板（例如 416x289）误当成框体，顺手清空窗口。
+	const bool whole_frame = x <= 8 && y <= ContentYOffset + 8 &&
+	                         x + width >= source_width - 8 &&
+	                         y + height >= source_height - ContentYOffset;
+	if (whole_frame) {
 		// 这一批写入就是整屏框体重绘（港口 / 航海 / 建筑进入时都会这样刷
 		// 一遍）。它不是窗口，而是新的画面基准：框体照常无条件换高清，只
 		// 把比它更早登记、已经被这次重绘覆盖掉的窗口作废。
@@ -13068,14 +13257,22 @@ void window_finalize_candidate(const WindowCandidate& candidate,
 			}
 		}
 		if (kept != window_rect_count) {
-			diag("FRAMEBASE batch=%u order=%u dropped=%u frame=%u",
-			     static_cast<unsigned>(frame_base_batch),
-			     static_cast<unsigned>(candidate.order),
-			     static_cast<unsigned>(window_rect_count - kept),
-			     static_cast<unsigned>(composite_count));
 		}
 		window_rect_count = kept;
-		return;
+		return WindowAccept::Reject;
+	}
+	// 通用几何约束（与场景无关）：窗口是内容区内部的闭合矩形，不会贴着
+	// 屏幕四边，也不会横贯整个内容区。新游戏 / 主菜单的大片天空、海面、
+	// 整幅色带都贴边或横贯整屏，靠这一条先挡掉。
+	if (x <= 2 || y <= 2 || x + width >= source_width - 2 ||
+	    y + height >= source_height - 2) {
+		return WindowAccept::Reject;
+	}
+	if (width * height * 100 > source_width * source_height * 60) {
+		return WindowAccept::Reject;
+	}
+	if (width >= source_width * 3 / 4 && height * 4 < width) {
+		return WindowAccept::Reject;
 	}
 
 	int paper_percent = 0;
@@ -13086,26 +13283,33 @@ void window_finalize_candidate(const WindowCandidate& candidate,
 	window_ring_stats(source, source_width, source_height, x, y, width, height,
 	                  paper, ring_percent, weakest_side);
 
-	diag("WINCAND x=%d y=%d w=%d h=%d paper=%06X inside=%d%% ring=%d%% weak=%d%% frame=%u",
-	     x, y, width, height, static_cast<unsigned>(paper), paper_percent,
-	     ring_percent, weakest_side, composite_count);
 
+	// 四边都必须有边框证据。旧的 `|| ring >= WindowRingStrongPercent`
+	// 让最弱边可以是 0：新游戏的天空 / 海面只有一条地平线，整体占比也能
+	// 过线，于是整块被当成窗口。窗口是闭合矩形，四条边都得有边框。
 	const bool strong_ring =
 	        ring_percent >= WindowRingMinPercent &&
-	        (weakest_side >= WindowRingSideMinPercent ||
-	         ring_percent >= WindowRingStrongPercent);
-	// 人物属性面板这类窗口内部有头像、文字，主色占比必然很低（实测 24%~34%），
-	// 但四周边框是完整的。纸色占比只在"没有边框证据"时才用来兜底，否则这些
-	// 面板永远登不上记，底图高清就会整块压住它们。
-	const bool solid_paper = paper_percent >= WindowPaperMinPercent;
+	        weakest_side >= WindowRingSideMinPercent;
+	// 纸色占比高只说明这是一块均匀色，不能单独当窗口：纯天空、海面、
+	// 大块面板的纸色占比都很高。至少要有边框痕迹才放行。
+	const bool solid_paper = paper_percent >= WindowPaperMinPercent &&
+	                         ring_percent >= 20;
 	if (!solid_paper && !strong_ring) {
-		diag("WINREJ x=%d y=%d w=%d h=%d why=%s inside=%d%% ring=%d%% weak=%d%% frame=%u",
-		     x, y, width, height, solid_paper ? "ring" : "paper",
-		     paper_percent, ring_percent, weakest_side, composite_count);
-		return;
+		// 纸色 / 边框还没到位：淡入、逐带上色时很常见，换下一帧重试。
+		return WindowAccept::Retry;
+	}
+	// 形状匹配（与场景无关，不看颜色）：海水的波光明暗、淡入淡出会整体
+	// 改变颜色，逐像素比色会把底图自身的新一帧误当成新窗口。窗口真正的
+	// 特征是"带来了新的结构"——文字、边框、图标；底图自身的海水、岛屿、
+	// 装饰框在颜色变化下仍保持相同的相邻像素关系。关系位一致即底图。
+	if (window_shape_matches_reference(candidate, source, source_width,
+	                                   source_height)) {
+		sea2_trace_event("REJECT shape %d,%d %dx%d", x, y, width, height);
+		return WindowAccept::Reject;
 	}
 	window_register(x, y, width, height, paper, candidate.order,
 	                candidate.batch, source, source_width, source_height);
+	return WindowAccept::Registered;
 }
 
 bool window_covered_by_newer(const int x, const int y, const uint32_t order,
@@ -13138,6 +13342,302 @@ bool sea2_hd_window_covers(const int x, const int y, const uint32_t order)
 // 每帧核对窗口。只在"露出来的边框"上取样：被更新的窗口或指针盖住的采样
 // 点跳过，不算不符。露出的采样点太少时保留记录（部分遮挡），等它再露出来；
 // 只有露出的边框也持续不符，才判定窗口真的消失。
+// 对话框纸面颜色：米黄 (r243,g227,b210) 及其内侧浅色 (243,210,162)。
+// 取自造船厂界面的实测调色板值。
+static bool style_paper_like(const uint32_t c)
+{
+	const int r = static_cast<int>((c >> 16) & 0xff);
+	const int g = static_cast<int>((c >> 8) & 0xff);
+	const int b = static_cast<int>(c & 0xff);
+	const bool main = std::abs(r - 243) <= 24 && std::abs(g - 227) <= 24 &&
+	                  std::abs(b - 210) <= 24;
+	const bool inner = std::abs(r - 243) <= 16 && std::abs(g - 210) <= 16 &&
+	                   std::abs(b - 162) <= 16;
+	return main || inner;
+}
+
+// 对话框边框棕色：深棕 (130,97,49) 与浅棕 (146,130,97)。
+static bool style_frame_like(const uint32_t c)
+{
+	const int r = static_cast<int>((c >> 16) & 0xff);
+	const int g = static_cast<int>((c >> 8) & 0xff);
+	const int b = static_cast<int>(c & 0xff);
+	const bool dark = std::abs(r - 130) <= 28 && std::abs(g - 97) <= 28 &&
+	                  std::abs(b - 49) <= 32;
+	const bool light = std::abs(r - 146) <= 24 && std::abs(g - 130) <= 24 &&
+	                   std::abs(b - 97) <= 24;
+	return dark || light;
+}
+
+// 纯画面样式匹配：找大块米黄纸面，外圈验棕框，四条边至少三条成立就登记。
+// 不依赖写追踪，建筑内动画也不会影响它。
+void detect_dialogs_by_style(const uint32_t* source, const int source_width,
+                             const int source_height)
+{
+	if (!source) {
+		return;
+	}
+	// ---- 结构化颜色判据 ----
+	// 先按 8×8 块求主色与占比。纸面不再限定为某一组米黄 RGB：任何
+	// 块内足够均匀、亮度又不低的颜色都可以是纸面；边框也不再限定为
+	// 棕色，只要四周边带里存在明显比纸面更暗的像素即可（真正的对话框
+	// 一定被更暗的框线围住，而两块相邻的亮色面板之间没有暗色分隔）。
+	const auto luma = [](const uint32_t c) {
+		const int r = static_cast<int>((c >> 16) & 0xff);
+		const int g = static_cast<int>((c >> 8) & 0xff);
+		const int b = static_cast<int>(c & 0xff);
+		return (r * 299 + g * 587 + b * 114) / 1000;
+	};
+	for (int by = 0; by < FrameDiffRows; ++by) {
+		for (int bx = 0; bx < FrameDiffCols; ++bx) {
+			std::array<uint32_t, 8> colors = {};
+			std::array<int, 8> counts      = {};
+			int used                       = 0;
+			int total                      = 0;
+			for (int sy = 0; sy < FrameDiffBlock; sy += 2) {
+				const int py = by * FrameDiffBlock + sy;
+				if (py >= source_height) {
+					break;
+				}
+				const auto* line =
+				        source + static_cast<size_t>(py) * source_width;
+				for (int sx = 0; sx < FrameDiffBlock; sx += 2) {
+					const int px = bx * FrameDiffBlock + sx;
+					if (px >= source_width) {
+						break;
+					}
+					const uint32_t c = line[px] & 0x00ffffffu;
+					++total;
+					int found = -1;
+					for (int i = 0; i < used; ++i) {
+						if (colour_close(colors[i], c)) {
+							found = i;
+							break;
+						}
+					}
+					if (found >= 0) {
+						++counts[found];
+					} else if (used < static_cast<int>(colors.size())) {
+						colors[used] = c;
+						counts[used] = 1;
+						++used;
+					}
+				}
+			}
+			int best = 0;
+			for (int i = 1; i < used; ++i) {
+				if (counts[i] > counts[best]) {
+					best = i;
+				}
+			}
+			auto& out = style_blocks[by * FrameDiffCols + bx];
+			out.color = used ? colors[best] : 0;
+			out.ratio = (used && total)
+			                    ? static_cast<uint8_t>(counts[best] * 100 / total)
+			                    : 0;
+		}
+	}
+	const auto block_at = [&](const int x, const int y) -> const StyleBlockInfo& {
+		const int bx = std::clamp(x / FrameDiffBlock, 0, FrameDiffCols - 1);
+		const int by = std::clamp(y / FrameDiffBlock, 0, FrameDiffRows - 1);
+		return style_blocks[by * FrameDiffCols + bx];
+	};
+	// 这一像素是不是纸面：已知米黄直接通过；否则要求所在块足够均匀，
+	// 且块主色不是暗色（暗色是边框 / 墨色 / 阴影）。
+	const auto paper_at = [&](const int x, const int y, const uint32_t c) {
+		if (style_paper_like(c)) {
+			return true;
+		}
+		const auto& blk = block_at(x, y);
+		return blk.ratio >= 70 && luma(blk.color) >= 120 &&
+		       colour_close(blk.color, c);
+	};
+	struct Block {
+		int x0;
+		int x1;
+		int y0;
+		int y1;
+		int missed;
+		uint32_t paper;
+	};
+	const auto side_ratio = [&](const int x0, const int x1, const int y0,
+	                            const int y1, const uint32_t paper) {
+		int total = 0;
+		int hits  = 0;
+		for (int y = y0; y <= y1; ++y) {
+			if (y < 0 || y >= source_height) {
+				continue;
+			}
+			const auto* line = source + static_cast<size_t>(y) * source_width;
+			for (int x = x0; x <= x1; ++x) {
+				if (x < 0 || x >= source_width) {
+					continue;
+				}
+				++total;
+				const uint32_t c = line[x] & 0x00ffffffu;
+				// 传统棕框是强证据；否则要求明显比纸面更暗，等价于
+				// "这里有一条通用边框线"。
+				if (style_frame_like(c) ||
+				    (paper != 0 && luma(c) + 40 <= luma(paper))) {
+					++hits;
+				}
+			}
+		}
+		return total == 0 ? 0 : hits * 100 / total;
+	};
+	const auto close_block = [&](const Block& blk) {
+		const int w = blk.x1 - blk.x0 + 1;
+		const int h = blk.y1 - blk.y0 + 1;
+		const int r_top    = side_ratio(blk.x0, blk.x1, blk.y0 - 3, blk.y0 - 1,
+		                                blk.paper);
+		const int r_bottom = side_ratio(blk.x0, blk.x1, blk.y1 + 1, blk.y1 + 3,
+		                                blk.paper);
+		const int r_left   = side_ratio(blk.x0 - 3, blk.x0 - 1, blk.y0, blk.y1,
+		                                blk.paper);
+		const int r_right  = side_ratio(blk.x1 + 1, blk.x1 + 3, blk.y0, blk.y1,
+		                                blk.paper);
+		int ok = 0;
+		if (r_top >= 20) {
+			++ok;
+		}
+		if (r_bottom >= 20) {
+			++ok;
+		}
+		if (r_left >= 20) {
+			++ok;
+		}
+		if (r_right >= 20) {
+			++ok;
+		}
+		if (w < 96 || h < 40) {
+			return;
+		}
+		if (ok < 3) {
+			return;
+		}
+		sea2_trace_event("STYLE %d,%d %dx%d sides=%d/%d/%d/%d", blk.x0, blk.y0,
+		                 w, h, r_top, r_bottom, r_left, r_right);
+		// 样式扫描不再直接登记：它只说明"这里像纸面"，必须和写追踪 / 帧差
+		// 一样走候选与统一验收，否则一块静态的大色面就能绕过纸色、边框、
+		// 几何全部判据直接变成窗口。
+		window_merge_candidate(blk.x0, blk.y0, blk.x1, blk.y1);
+	};
+
+	std::array<Block, 16> open = {};
+	size_t open_count          = 0;
+	struct Seg {
+		int x0;
+		int x1;
+		uint32_t paper;
+	};
+	// 对话框中间的文字是深色，会把一行纸面切成多段。允许段内夹杂这么宽的
+	// 非纸色（字缝 / 笔画），把被文字打断的纸面重新接成一段。
+	constexpr int DialogInkGap = 28;
+	for (int y = 0; y < source_height; ++y) {
+		const auto* line = source + static_cast<size_t>(y) * source_width;
+		std::array<Seg, 8> segs = {};
+		size_t seg_count        = 0;
+		int run_start = -1;
+		int run_end   = -1;
+		int run_paper = 0;
+		for (int x = 0; x < source_width;) {
+			if (!paper_at(x, y, line[x] & 0x00ffffffu)) {
+				++x;
+				continue;
+			}
+			const int start = x;
+			while (x < source_width &&
+			       paper_at(x, y, line[x] & 0x00ffffffu)) {
+				++x;
+			}
+			const int end = x - 1;
+			const auto close_run = [&]() {
+				if (run_start < 0) {
+					return;
+				}
+				const int span = run_end - run_start + 1;
+				// 纸色要占整段的足够比例，避免把背景上零散同色像素连成假块。
+				if (span >= 96 && run_paper * 100 >= span * 45 &&
+				    seg_count < segs.size()) {
+					segs[seg_count++] = {run_start, run_end,
+					                     line[run_start] & 0x00ffffffu};
+				}
+				run_start = -1;
+			};
+			if (run_start >= 0 && start - run_end - 1 <= DialogInkGap) {
+				run_paper += end - start + 1;
+				run_end = end;
+			} else {
+				close_run();
+				run_start = start;
+				run_end   = end;
+				run_paper = end - start + 1;
+			}
+		}
+		if (run_start >= 0) {
+			const int span = run_end - run_start + 1;
+			if (span >= 96 && run_paper * 100 >= span * 45 &&
+			    seg_count < segs.size()) {
+				segs[seg_count++] = {run_start, run_end,
+				                     line[run_start] & 0x00ffffffu};
+			}
+		}
+		std::array<Block, 16> next = {};
+		size_t next_count          = 0;
+		std::array<bool, 8> used   = {};
+		for (size_t i = 0; i < open_count; ++i) {
+			bool extended = false;
+			for (size_t j = 0; j < seg_count; ++j) {
+				if (used[j]) {
+					continue;
+				}
+				// 抖动纸面的左右端点会随行相位变化，不能再要求端点接近。
+				// 只要两行的主体大面积重叠，它们就是同一块矩形纸面。
+				const int overlap = std::min(segs[j].x1, open[i].x1) -
+				                    std::max(segs[j].x0, open[i].x0) + 1;
+				const int narrower =
+				        std::min(segs[j].x1 - segs[j].x0 + 1,
+				                 open[i].x1 - open[i].x0 + 1);
+				if (overlap > 0 && overlap * 100 >= narrower * 70) {
+					used[j]        = true;
+					open[i].x0     = std::min(open[i].x0, segs[j].x0);
+					open[i].x1     = std::max(open[i].x1, segs[j].x1);
+					open[i].y1     = y;
+					open[i].missed = 0;
+					if (next_count < next.size()) {
+						next[next_count++] = open[i];
+					}
+					extended = true;
+					break;
+				}
+			}
+			if (!extended) {
+				// 菜单各栏之间有一至数像素高的横向分隔框。让纸面块跨过
+				// 这条细线继续配对，否则每一栏都只有十几像素高，必然被
+				// 当成小块丢弃，整个菜单也就进不了窗口矩形。
+				if (open[i].missed < 4 && next_count < next.size()) {
+					auto carried = open[i];
+					++carried.missed;
+					next[next_count++] = carried;
+				} else {
+					close_block(open[i]);
+				}
+			}
+		}
+		for (size_t j = 0; j < seg_count; ++j) {
+			if (!used[j] && next_count < next.size()) {
+				next[next_count++] = {segs[j].x0, segs[j].x1, y, y, 0,
+				                      segs[j].paper};
+			}
+		}
+		open       = next;
+		open_count = next_count;
+	}
+	for (size_t i = 0; i < open_count; ++i) {
+		close_block(open[i]);
+	}
+}
+
 void window_verify(const uint32_t* source, const int source_width,
                    const int source_height)
 {
@@ -13152,6 +13652,8 @@ void window_verify(const uint32_t* source, const int source_width,
 		// 之前按窗口登记过的，在这里丢掉，窗口恢复就不会再把高清边框改回 4x。
 		if (rect_is_portrait_frame(window.x, window.y, window.width,
 		                           window.height)) {
+			sea2_trace_event("VERIFY drop portrait %d,%d %dx%d", window.x,
+			                 window.y, window.width, window.height);
 			continue;
 		}
 		int exposed    = 0;
@@ -13193,6 +13695,13 @@ void window_verify(const uint32_t* source, const int source_width,
 			continue;
 		}
 		window.hidden_frames = 0;
+		// 建筑内不做"与底图差异比例"核验：对话框纸色和港口面板纸色是同一种
+		// 米黄，对话框盖上去后差异像素只有字迹和边框（实测 0.9%~4.9%），
+		// 任何阈值都落在分布中间，同一块菜单会时而保留、时而丢弃，表现为
+		// "有时穿透、有时不穿透"。建筑内窗口只由换场景 / 离开建筑清除；
+		// 对话框已经关闭时，window_restore_pixels 里的"与参考相同就保留高清"
+		// 会让该区域自动恢复高清，残留矩形不会把面板钉在低清上。
+		bool paper_present = false;
 		// 纸色几乎完全消失：这个矩形记录的填充色在画面里已经基本不存在，
 		// 说明对应的面板早就关掉了，只是边框采样点恰好还和底图纹理对得上
 		// （地图形状、装饰边框）。这种记录若留着，窗口恢复会把整块区域钉在
@@ -13226,19 +13735,27 @@ void window_verify(const uint32_t* source, const int source_width,
 			if (paper_samples >= 64 && paper_hits * 100 < paper_samples) {
 				++window.lost_frames;
 				if (window.lost_frames >= WindowLostFrames) {
-					diag("WINDROP x=%d y=%d w=%d h=%d why=paper gone=%d/%d frame=%u",
-					     window.x, window.y, window.width, window.height,
-					     paper_hits, paper_samples, composite_count);
+					sea2_trace_event(
+					        "VERIFY drop paper %d,%d %dx%d hits=%d/%d",
+					        window.x, window.y, window.width, window.height,
+					        paper_hits, paper_samples);
 					continue;
 				}
 			}
+			// 纸面还占两成以上：窗口显然还在，边框上的动画不该判它消失。
+			if (paper_samples >= 64 &&
+			    paper_hits * 100 >= paper_samples * 20) {
+				paper_present = true;
+			}
 		}
-		if (mismatched * 100 > exposed * WindowBorderMismatchPercent) {
+		if (!paper_present &&
+		    mismatched * 100 > exposed * WindowBorderMismatchPercent) {
 			++window.lost_frames;
 			if (window.lost_frames >= WindowLostFrames) {
-				diag("WINDROP x=%d y=%d w=%d h=%d exposed=%d mismatch=%d frame=%u",
-				     window.x, window.y, window.width, window.height,
-				     exposed, mismatched, composite_count);
+				sea2_trace_event(
+				        "VERIFY drop border %d,%d %dx%d mismatch=%d/%d",
+				        window.x, window.y, window.width, window.height,
+				        mismatched, exposed);
 				continue;
 			}
 		} else {
@@ -13249,12 +13766,228 @@ void window_verify(const uint32_t* source, const int source_width,
 	window_rect_count = kept;
 }
 
+// 块级帧差：与上一帧逐块比较，把局部变化块合并成矩形候选。写追踪只覆盖
+// VGA planar 写入一个漏斗，链式写入 / DMA / 模式切换的绘制它收不到；帧差
+// 作为独立信号补上。只处理"局部、非整屏"的变化，并先做一次与
+// window_finalize_candidate 同源的纸色 / 边框预判，避免文字刷新、指针移动
+// 这类噪音把候选表塞满。
+void window_frame_diff_candidates(const uint32_t* source,
+                                  const int source_width,
+                                  const int source_height)
+{
+	if (!source || source_width != VgaWidth || source_height != VgaHeight) {
+		return;
+	}
+	static std::array<uint8_t, FrameDiffLen> changed = {};
+	changed.fill(0);
+	int changed_blocks = 0;
+	if (window_prev_frame_valid) {
+		for (int by = 0; by < FrameDiffRows; ++by) {
+			const int py = by * FrameDiffBlock;
+			for (int bx = 0; bx < FrameDiffCols; ++bx) {
+				const int px = bx * FrameDiffBlock;
+				int diff     = 0;
+				for (int y = 0; y < FrameDiffBlock; ++y) {
+					const int yy      = py + y;
+					const int yy_down = std::min(yy + 1, source_height - 1);
+					const auto* cur =
+					        source + static_cast<size_t>(yy) * source_width + px;
+					const auto* old =
+					        window_prev_frame.data() +
+					        static_cast<size_t>(yy) * VgaWidth + px;
+					const auto* cur_down =
+					        source + static_cast<size_t>(yy_down) * source_width + px;
+					const auto* old_down =
+					        window_prev_frame.data() +
+					        static_cast<size_t>(yy_down) * VgaWidth + px;
+					for (int x = 0; x < FrameDiffBlock; ++x) {
+						// 只比较"与右邻 / 下邻是否相等"的结构关系位，不比较
+						// 颜色：海水波光、淡入淡出只改颜色，关系位不变，不
+						// 算帧差；窗口出现会带来新的文字 / 边框结构，关系位
+						// 随之改变。
+						const int xn = std::min(x + 1, source_width - 1 - px);
+						const uint32_t c0 = cur[x] & 0x00ffffffu;
+						const uint32_t o0 = old[x] & 0x00ffffffu;
+						const bool cur_h = c0 == (cur[xn] & 0x00ffffffu);
+						const bool cur_v = c0 == (cur_down[x] & 0x00ffffffu);
+						const bool old_h = o0 == (old[xn] & 0x00ffffffu);
+						const bool old_v = o0 == (old_down[x] & 0x00ffffffu);
+						if (cur_h != old_h || cur_v != old_v) {
+							++diff;
+						}
+					}
+				}
+				if (diff >= FrameDiffBlockPixelDelta) {
+					changed[by * FrameDiffCols + bx] = 1;
+					++changed_blocks;
+				}
+			}
+		}
+	}
+	// 保存本帧供下一次比较：无论本帧是否产生候选都要更新，否则淡入 /
+	// 换场景之后的第一帧会把整屏都当成变化。
+	for (int y = 0; y < source_height; ++y) {
+		std::memcpy(window_prev_frame.data() +
+		                    static_cast<size_t>(y) * VgaWidth,
+		            source + static_cast<size_t>(y) * source_width,
+		            static_cast<size_t>(VgaWidth) * sizeof(uint32_t));
+	}
+	window_prev_frame_valid = true;
+
+	if (changed_blocks == 0 ||
+	    changed_blocks * 100 >= FrameDiffLen * FrameDiffMaxPercent) {
+		return;
+	}
+
+	struct Block {
+		int bx0;
+		int bx1;
+		int by0;
+		int by1;
+		// 这一簇真正包含的变化块。包围盒会把 L 形 / 分叉的簇算成一大块。
+		WindowBlockMask mask;
+	};
+	// 变化块转成像素矩形并做快速预判，像窗口才交给候选表。
+	const auto emit_block = [&](const Block& b) {
+		const int px0 = b.bx0 * FrameDiffBlock;
+		const int py0 = b.by0 * FrameDiffBlock;
+		const int px1 = (b.bx1 + 1) * FrameDiffBlock - 1;
+		const int py1 = (b.by1 + 1) * FrameDiffBlock - 1;
+		const int w   = px1 - px0 + 1;
+		const int h   = py1 - py0 + 1;
+		if (w < WindowMinWidthPx || h < WindowMinHeightPx ||
+		    w * h < WindowMinAreaPx) {
+			return;
+		}
+		// 细长条是文字行 / 分隔线，不是窗口。
+		if (w > h * 8 || h > w * 8) {
+			return;
+		}
+		if (w * h * 100 > VgaWidth * VgaHeight * FrameDiffMaxRectPercent) {
+			return;
+		}
+		int paper_percent = 0;
+		const uint32_t paper = window_paper_color(
+		        source, source_width, source_height, px0, py0, w, h,
+		        paper_percent);
+		int ring_percent = 0;
+		int weakest_side = 0;
+		window_ring_stats(source, source_width, source_height, px0, py0, w, h,
+		                  paper, ring_percent, weakest_side);
+		const bool strong_ring =
+		        ring_percent >= WindowRingMinPercent &&
+		        (weakest_side >= WindowRingSideMinPercent ||
+		         ring_percent >= WindowRingStrongPercent);
+		if (paper_percent < WindowPaperMinPercent && !strong_ring) {
+			return;
+		}
+		sea2_trace_event("FRAMEDIFF %d,%d %dx%d paper=%d ring=%d weak=%d",
+		                 px0, py0, w, h, paper_percent, ring_percent,
+		                 weakest_side);
+		window_merge_candidate(px0, py0, px1, py1, &b.mask);
+	};
+
+	std::array<Block, 16> open = {};
+	size_t open_count          = 0;
+	for (int by = 0; by < FrameDiffRows; ++by) {
+		struct Run {
+			int x0;
+			int x1;
+		};
+		std::array<Run, 16> runs = {};
+		size_t run_count         = 0;
+		int bx                   = 0;
+		while (bx < FrameDiffCols) {
+			if (!changed[by * FrameDiffCols + bx]) {
+				++bx;
+				continue;
+			}
+			const int start = bx;
+			while (bx < FrameDiffCols && changed[by * FrameDiffCols + bx]) {
+				++bx;
+			}
+			if (run_count < runs.size()) {
+				runs[run_count++] = {start, bx - 1};
+			}
+		}
+		std::array<Block, 16> next = {};
+		size_t next_count          = 0;
+		std::array<bool, 16> used  = {};
+		for (size_t i = 0; i < open_count; ++i) {
+			bool extended = false;
+			for (size_t j = 0; j < run_count; ++j) {
+				if (used[j]) {
+					continue;
+				}
+				const int overlap = std::min(runs[j].x1, open[i].bx1) -
+				                    std::max(runs[j].x0, open[i].bx0) + 1;
+				const int narrower =
+				        std::min(runs[j].x1 - runs[j].x0 + 1,
+				                 open[i].bx1 - open[i].bx0 + 1);
+				if (overlap > 0 && overlap * 100 >= narrower * 50) {
+					used[j]     = true;
+					open[i].bx0 = std::min(open[i].bx0, runs[j].x0);
+					open[i].bx1 = std::max(open[i].bx1, runs[j].x1);
+					open[i].by1 = by;
+					for (int cell = runs[j].x0; cell <= runs[j].x1; ++cell) {
+						open[i].mask.set(by * FrameDiffCols + cell);
+					}
+					if (next_count < next.size()) {
+						next[next_count++] = open[i];
+					}
+					extended = true;
+					break;
+				}
+			}
+			if (!extended) {
+				emit_block(open[i]);
+			}
+		}
+		for (size_t j = 0; j < run_count; ++j) {
+			if (!used[j] && next_count < next.size()) {
+				auto& block = next[next_count++];
+				block.bx0   = runs[j].x0;
+				block.bx1   = runs[j].x1;
+				block.by0   = by;
+				block.by1   = by;
+				for (int cell = runs[j].x0; cell <= runs[j].x1; ++cell) {
+					block.mask.set(by * FrameDiffCols + cell);
+				}
+			}
+		}
+		open       = next;
+		open_count = next_count;
+	}
+	for (size_t i = 0; i < open_count; ++i) {
+		emit_block(open[i]);
+	}
+}
+
 void window_update(const uint32_t* source, const int source_width,
                    const int source_height)
 {
 	if (!hd_enabled || source_width != VgaWidth || source_height != VgaHeight) {
 		return;
 	}
+	++sea2_hd_frame_index;
+	sea2_trace_event("FRAME scene=%d building=%d fading=%d dirty=%d",
+	                 static_cast<int>(sea2_scene), scene_in_building ? 1 : 0,
+	                 screen_fading ? 1 : 0, vga_write_dirty ? 1 : 0);
+
+	// 块级帧差：与写追踪互补的脏区信号。淡入淡出期间整屏都在变，
+	// 不作为窗口来源。
+	if (!screen_fading) {
+		window_frame_diff_candidates(source, source_width, source_height);
+	}
+
+	// 建筑内窗口（菜单 / 面板）都是整块一次性画完的。候选年龄 / 稳定确认
+	// 压到最低，保证整块画完当帧就成窗；顶部的小条由恢复阶段的"当前右侧
+	// 累积写入"立即覆盖，不再为了等它而多停一批，避免识别速度又降下来。
+	const uint32_t still_batches_needed = scene_in_building ? 1
+	                                                        : WindowAccumStillBatches;
+	const int age_needed = scene_in_building ? 1 : WindowCandidateAge;
+	const uint32_t stable_frames_needed =
+	        scene_in_building ? 1 : WindowCandidateStableFrames;
 	if (vga_write_dirty) {
 		// 把本批写入并进累积图。整块界面画完后（连续几批没有新字节）再
 		// 一次性切矩形，这样 8 行高的横带也能拼成完整的窗口。
@@ -13275,9 +14008,10 @@ void window_update(const uint32_t* source, const int source_width,
 		} else {
 			++vga_write_accum_still;
 		}
-		if (vga_write_accum_still >= WindowAccumStillBatches ||
+		if (vga_write_accum_still >= still_batches_needed ||
 		    vga_write_accum_batches >= WindowAccumMaxBatches) {
-			window_extract_write_rects(vga_write_accum.data());
+			window_extract_write_rects(vga_write_accum.data(), source,
+			                           source_width, source_height);
 			vga_write_accum.fill(0);
 			vga_write_accum_batches = 0;
 			vga_write_accum_still   = 0;
@@ -13294,60 +14028,42 @@ void window_update(const uint32_t* source, const int source_width,
 			++candidate.stable_frames;
 		}
 		++candidate.age;
-		if (candidate.age < WindowCandidateAge) {
+		if (candidate.age < age_needed) {
 			continue;
 		}
-		if (candidate.stable_frames < WindowCandidateStableFrames) {
+		if (candidate.stable_frames < stable_frames_needed) {
 			// 还在展开 / 收起：先不登记；变了太久就丢掉，别占着候选表。
 			if (candidate.age >= WindowCandidateMaxAge) {
 				candidate.used = false;
 			}
 			continue;
 		}
-		window_finalize_candidate(candidate, source, source_width,
-		                          source_height);
+		const WindowAccept accept =
+		        window_finalize_candidate(candidate, source, source_width,
+		                                  source_height);
+		sea2_trace_event(
+		        "CAND %d,%d %dx%d accept=%s retries=%u age=%u stable=%u",
+		        candidate.x0, candidate.y0, candidate.x1 - candidate.x0 + 1,
+		        candidate.y1 - candidate.y0 + 1,
+		        accept == WindowAccept::Registered
+		                ? "registered"
+		                : (accept == WindowAccept::Retry ? "retry" : "reject"),
+		        static_cast<unsigned>(candidate.reject_count),
+		        static_cast<unsigned>(candidate.age),
+		        static_cast<unsigned>(candidate.stable_frames));
+		// 画面层面暂时不达标（淡入 / 逐带上色仍在进行）时保留候选，
+		// 用后续几帧的新画面重试，避免整块菜单被永久漏掉；结构性拒绝
+		// 或重试次数超限才彻底丢弃。
+		if (accept == WindowAccept::Retry &&
+		    candidate.reject_count < WindowCandidateRetryLimit) {
+			++candidate.reject_count;
+			continue;
+		}
 		candidate.used = false;
 	}
 	// 淡出、淡入期间颜色整体在变，这时核对边框只会误伤记录。
 	if (!screen_fading) {
 		window_verify(source, source_width, source_height);
-	}
-
-	// 窗口集合（含次序与"已判死"标记）一变就打一份快照。静态画面时合成帧
-	// 不再增长，只有事件驱动的日志才能对上人眼看到的那一刻。
-	uint64_t hash = 1469598103934665603ull;
-	const auto mix = [&hash](const uint64_t value) {
-		hash ^= value;
-		hash *= 1099511628211ull;
-	};
-	mix(frame_base_batch);
-	mix(window_rect_count);
-	for (size_t i = 0; i < window_rect_count; ++i) {
-		const auto& w = window_rects[i];
-		mix(static_cast<uint64_t>(w.x) << 40 | static_cast<uint64_t>(w.y) << 28 |
-		    static_cast<uint64_t>(w.width) << 16 |
-		    static_cast<uint64_t>(w.height));
-		mix(w.order);
-		mix(w.batch);
-		mix(w.lost_frames);
-	}
-	static uint64_t logged_window_hash = 0;
-	if (hash != logged_window_hash) {
-		logged_window_hash = hash;
-		diag("WINSET base_batch=%u n=%u frame=%u",
-		     static_cast<unsigned>(frame_base_batch),
-		     static_cast<unsigned>(window_rect_count),
-		     static_cast<unsigned>(composite_count));
-		for (size_t i = 0; i < window_rect_count; ++i) {
-			const auto& w = window_rects[i];
-			diag("WINSET-RECT i=%u x=%d y=%d w=%d h=%d order=%u batch=%u lost=%u paper=%06X frame=%u",
-			     static_cast<unsigned>(i), w.x, w.y, w.width, w.height,
-			     static_cast<unsigned>(w.order),
-			     static_cast<unsigned>(w.batch),
-			     static_cast<unsigned>(w.lost_frames),
-			     static_cast<unsigned>(w.paper),
-			     static_cast<unsigned>(composite_count));
-		}
 	}
 }
 
@@ -13357,12 +14073,22 @@ void window_update(const uint32_t* source, const int source_width,
 //   - 窗口内后画的文字 / 第3层仍然走正常的高清替换；
 //   - 被新窗口部分遮住时，只有被遮住的那块恢复，露出的部分照常高清。
 //
-// 覆盖是无条件的：只看"游戏这一帧有没有重画这一格"，不看 hd_art_mask。
-// hd_art_mask 是第1层自己画的标记，拿它挡住第2层就等于让低层否决高层，
-// 属性面板的纸面因此透出高清地图（穿透）。
+// 覆盖是无条件的：只看"游戏这一帧有没有重画这一格"，不看第1层自己画了
+// 什么；拿低层的标记挡住第2层就等于让低层否决高层，属性面板的纸面会因此
+// 透出高清地图（穿透）。
+#pragma endregion
+
+// ============================================================================
+// 模块 13 · 窗口恢复、分层合成与指针出口
+// window_restore_pixels 及其后的分层合成：窗口恢复 → 立绘 → 文字 → 是否框
+// → 指针。这是每帧最终的合成出口。
+// ============================================================================
+#pragma region Module 13 - Window restore and composite output
 void window_restore_pixels(const uint32_t* source, const int source_width,
                            const int source_height, uint32_t* destination,
-                           const int destination_pitch)
+                           const int destination_pitch,
+                           const bool restore_whole_frame,
+                           const bool building_overlay)
 {
 	// 窗口是多批写入累积出来的，写追踪会把一块完整面板拆成上下几个候选，
 	// 相邻候选之间常留下一条 16px 的窄缝（面板的标题带 / 数值带在累积图里
@@ -13410,47 +14136,469 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 			}
 		}
 	}
+	// 资料框的窗口跟踪不可靠：框体是带状擦除动画，外框还被六固定头像的
+	// 装饰框切过。只要资料框还在屏上（立绘刚画过，或本帧仍能认到纸面），
+	// 就把整块矩形并进来，靠逐像素的"游戏这一帧真的重画过才恢复"判定，
+	// 保证纸面始终压住底图，展开 / 收起过程也不例外。
+	// 资料框只按本帧纸面扫描给出的实际范围恢复（开合动画期间纸面比整个矩形
+	// 小，整块矩形全并进来会把还没被纸面盖住的底图提前退回原像素）。外扩量
+	// 小于 inside_profile_dialog 的外扩量：恢复范围整个落在"取消装饰外框保护"
+	// 的范围里，边界那一圈才不会忽明忽暗。
+	{
+		int px0 = 0;
+		int py0 = 0;
+		int px1 = 0;
+		int py1 = 0;
+		if (profile_dialog_rect(px0, py0, px1, py1,
+		                        ProfileDialogRestoreGuard)) {
+			bx0 = std::min(bx0, px0);
+			by0 = std::min(by0, py0);
+			bx1 = std::max(bx1, px1);
+			by1 = std::max(by1, py1);
+			any = true;
+		}
+	}
+	if (restore_whole_frame) {
+		// 港口整幅框体：不再依赖"对话框有没有被写追踪登记成窗口"。整屏逐像素
+		// 比较即可——与参考底图相同的格子保留高清，不同的格子就是游戏这一帧
+		// 真正画上去的内容（对话框、菜单、滚动的地图），一律退回游戏原像素。
+		// 透明区域本来就只有 4 倍原始像素，写回去看不出差别。
+		bx0 = 0;
+		by0 = 0;
+		bx1 = source_width;
+		by1 = source_height;
+		any = true;
+	}
+	// 建筑内：把右侧面板上被识别出来的文字格一并并进恢复范围。游戏在面板上
+	// 后画出来的菜单 / 数值，字格位置可能落在写追踪登记的窗口矩形之外一点点
+	// （面板上下留白、分隔缝），只恢复窗口矩形会漏掉这些格子，底层高清面板
+	// （已烘焙的标签 / 示例数值）就从缝里透出来。字格是"游戏这一帧真的写字了"
+	// 的直接证据，把它们的矩形也纳入，窗口边界不再靠猜。
+	if (building_overlay) {
+		for (const auto& cell : text_cells) {
+			// 只采信当前画面仍能读到的字格。text_cells 会跨帧保留记录，
+			// 退出建筑 / 关闭菜单后若继续拿旧记录强制恢复，那一块就会永远
+			// 被钉在低清上。
+			if (!cell.seen_this_frame || cell.x < 440) {
+				continue;  // 只并入右侧面板，左/中部的字格不扩大恢复范围
+			}
+			const int cx0 = static_cast<int>(cell.x);
+			const int cy0 = static_cast<int>(cell.y) + ContentYOffset;
+			const int cx1 = std::min(source_width, cx0 + TextGlyphWidth);
+			const int cy1 = std::min(source_height, cy0 + TextGlyphHeight);
+			if (cx1 <= cx0 || cy1 <= cy0) {
+				continue;
+			}
+			bx0 = std::min(bx0, std::max(0, cx0));
+			by0 = std::min(by0, std::max(0, cy0));
+			bx1 = std::max(bx1, cx1);
+			by1 = std::max(by1, cy1);
+			any = true;
+		}
+	}
 	if (!any) {
 		return;
 	}
+	// The portraits the composite loop painted this frame are HD art and must
+	// survive the restore: both the six fixed boxes of the character selection
+	// screen and a portrait shown inside a dialog. Only pixels the game really
+	// drew over (covered: pointer / text / a newer window) are restored.
+	//
+	// The decorative frames around the six fixed boxes are part of the
+	// background picture, so a hover repaint of the ring must not drop them to
+	// 4x. That protection only applies while the ring is actually exposed: when
+	// a real dialog covers the ring (a character profile window, for example),
+	// keeping it HD would paint the ring over the dialog.
+	//
+	// 这些保护原先写在逐像素循环里：每遇到一个被游戏重画过的像素，就遍历一次
+	// draw_commands（装饰外框还要再遍历一次 window_rects）。面板打开时这是
+	// 640x400 的像素乘以命令数再乘以窗口数，是港口场景最重的一段。现在先把
+	// "需要保留高清"的像素整体算成一张位图，逐像素循环里只查一位。
+	constexpr int PortraitGuardSlack = 2;
+	bx0 = std::max(0, bx0);
+	by0 = std::max(0, by0);
+	bx1 = std::min(source_width, bx1);
+	by1 = std::min(source_height, by1);
+	if (bx1 <= bx0 || by1 <= by0) {
+		return;
+	}
+	// 角色选择界面每帧记一次恢复范围：右侧竖条这类"只在某几帧忽明忽暗"的
+	// 问题，靠这个能看出是范围在跳还是像素判定在跳。
+	if (portrait_scene_active) {
+		sea2_trace_event("RESTORE %d,%d %dx%d profile=%d paper=%d accum=%d",
+		                 bx0, by0, bx1 - bx0, by1 - by0,
+		                 (profile_dialog_open() ||
+		                  profile_dialog_paper_on_screen)
+		                         ? 1
+		                         : 0,
+		                 profile_dialog_paper_on_screen ? 1 : 0,
+		                 static_cast<int>(vga_write_accum_batches));
+	}
+	const int box_width  = bx1 - bx0;
+	const int box_height = by1 - by0;
+	const size_t box_pixels = static_cast<size_t>(box_width) * box_height;
+	static std::vector<uint8_t> art_kept;
+	art_kept.assign(box_pixels, 0);
 	{
-		const int x0 = bx0;
-		const int y0 = by0;
-		const int x1 = bx1;
-		const int y1 = by1;
-		for (int y = y0; y < y1; ++y) {
-			const uint32_t* src_row =
-			        source + static_cast<size_t>(y) * source_width;
-			for (int dy = 0; dy < HdScale; ++dy) {
-				uint32_t* dst_row = destination +
-				        (static_cast<size_t>(y) * HdScale + dy) *
-				                destination_pitch;
-				for (int x = x0; x < x1; ++x) {
-					// 参考缺失：这一格不在底图快照覆盖范围内，无从判断游戏
-					// 有没有重画，保留第1层已经画好的高清。
-					const auto ref_index = static_cast<size_t>(y) * VgaWidth + x;
-					if (frame_reference_valid[ref_index] == 0) {
-						continue;
-					}
-					// 与参考底图逐像素相同：游戏没在这格重画任何东西，
-					// 高清底图 / 立绘保留。
-					if ((src_row[x] & 0x00ffffffu) ==
-					    (frame_reference_low[ref_index] & 0x00ffffffu)) {
-						continue;
-					}
-					// 底图自己在动（海面波浪、调色板轮转）：第1层已经判定
-					// 这格仍属于底图颜色类，是底图而不是窗口内容，高清保留。
-					if (frame_map_keep[ref_index] != 0) {
-						continue;
-					}
-					const auto color = src_row[x];
-					uint32_t* out = dst_row +
-					        static_cast<size_t>(x) * HdScale;
-					out[0] = color;
-					out[1] = color;
-					out[2] = color;
-					out[3] = color;
+		// 真实窗口（非装饰框、未失效、本帧仍遮挡）的逐像素掩码，只在外框
+		// 判定需要时才建立。
+		static std::vector<uint8_t> real_window_mask;
+		bool any_real_window = false;
+		if (portrait_scene_active) {
+			real_window_mask.assign(box_pixels, 0);
+			for (size_t i = 0; i < window_rect_count; ++i) {
+				const auto& window = window_rects[i];
+				if (window.lost_frames != 0) {
+					continue;
 				}
+				if (frame_base_known && window.batch < frame_base_batch) {
+					continue;
+				}
+				if (window_occludes_valid && window_occludes[i] == 0) {
+					continue;
+				}
+				// 悬停 / 选中头像时重画的那圈装饰框不是窗口，不能拿它否决自己。
+				if (rect_is_portrait_frame(window.x, window.y, window.width,
+				                           window.height)) {
+					continue;
+				}
+				const int wx0 = std::max(bx0, std::max(0, window.x));
+				const int wy0 = std::max(by0, std::max(0, window.y));
+				const int wx1 = std::min(
+				        bx1, std::min(source_width, window.x + window.width));
+				const int wy1 = std::min(
+				        by1, std::min(source_height, window.y + window.height));
+				if (wx1 <= wx0 || wy1 <= wy0) {
+					continue;
+				}
+				for (int y = wy0; y < wy1; ++y) {
+					auto* row = real_window_mask.data() +
+					            static_cast<size_t>(y - by0) * box_width;
+					std::fill(row + (wx0 - bx0), row + (wx1 - bx0),
+					          static_cast<uint8_t>(1));
+				}
+				any_real_window = true;
+			}
+		}
+		const bool dialog_on_screen =
+		        profile_dialog_open() || profile_dialog_paper_on_screen;
+		for (const auto& command : draw_commands) {
+			if (!command.painted_last) {
+				continue;
+			}
+			const int px = static_cast<int>(command.x);
+			const int py = static_cast<int>(command.y) + ContentYOffset;
+			// 本体：六固定框与对话框里的立绘都要保护。被窗口 / 指针盖住的
+			// 像素不保护（covered），交给游戏原像素。
+			const int cx0 = std::max(bx0, px);
+			const int cy0 = std::max(by0, py);
+			const int cx1 = std::min(bx1, px + Kao64Width);
+			const int cy1 = std::min(by1, py + Kao64Height);
+			for (int y = cy0; y < cy1; ++y) {
+				auto* keep = art_kept.data() +
+				             static_cast<size_t>(y - by0) * box_width;
+				const auto* covered_row = command.covered.data() +
+				        static_cast<size_t>(y - py) * Kao64Width;
+				for (int x = cx0; x < cx1; ++x) {
+					if (covered_row[x - px] == 0) {
+						keep[x - bx0] = 1;
+					}
+				}
+			}
+			// 装饰外框只属于六固定头像（底图的一部分），且只有没人盖住时才
+			// 保留高清；否则资料框之类的窗口上面会透出一条外框。
+			if (!portrait_scene_active || !is_scene_portrait_box(command)) {
+				continue;
+			}
+			const int left = px - PortraitFrameLeft - PortraitGuardSlack;
+			const int top  = py - PortraitFrameTop - PortraitGuardSlack;
+			const int right =
+			        px + Kao64Width + PortraitFrameRight + PortraitGuardSlack;
+			const int bottom =
+			        py + Kao64Height + PortraitFrameBottom + PortraitGuardSlack;
+			const int rx0 = std::max(bx0, left);
+			const int ry0 = std::max(by0, top);
+			const int rx1 = std::min(bx1, right);
+			const int ry1 = std::min(by1, bottom);
+			for (int y = ry0; y < ry1; ++y) {
+				auto* keep = art_kept.data() +
+				             static_cast<size_t>(y - by0) * box_width;
+				const auto* wrow = any_real_window
+				                           ? real_window_mask.data() +
+				                                     static_cast<size_t>(y - by0) *
+				                                             box_width
+				                           : nullptr;
+				for (int x = rx0; x < rx1; ++x) {
+					// 本体已按 covered 处理过：被盖住的像素不能因为外框再被保护。
+					if (x >= px && x < px + Kao64Width && y >= py &&
+					    y < py + Kao64Height) {
+						continue;
+					}
+					if (dialog_on_screen && inside_profile_dialog(x, y)) {
+						continue;
+					}
+					if (wrow != nullptr && wrow[x - bx0] != 0) {
+						continue;
+					}
+					keep[x - bx0] = 1;
+				}
+			}
+		}
+	}
+	// 建筑内使用两种掩码：真实窗口 / 当前写入区无条件退回游戏像素，防止
+	// 底图文字穿透；当前文字格只取消 frame_map_keep 的误保护，仍允许
+	// src == 参考时保留高清，避免旧文字格把退出后的底图永久钉成低清。
+	// 立绘 / 内景高清美术（hd_art / keep）仍然保留，不在窗口里被误擦。
+	static std::vector<uint8_t> force_low;
+	static std::vector<uint8_t> override_keep;
+	// 强制区里"与参考底图相同"的像素不能抄 source（那就是原图繁体字），
+	// 统一用所在窗口的纸色覆盖。纸色每个窗口只算一次，不再依赖局部抖动
+	// 相位，因此同一块菜单不会时而找得到纸色、时而找不到。
+	static std::vector<uint32_t> force_color;
+	force_low.clear();
+	override_keep.clear();
+	force_color.clear();
+	if (building_overlay) {
+		force_low.assign(box_pixels, 0);
+		override_keep.assign(box_pixels, 0);
+		force_color.assign(box_pixels, 0);
+		const auto fill_color = [&](int rx0, int ry0, int rx1, int ry1,
+		                            const uint32_t color) {
+			rx0 = std::max(bx0, rx0);
+			ry0 = std::max(by0, ry0);
+			rx1 = std::min(bx1, rx1);
+			ry1 = std::min(by1, ry1);
+			if (rx1 <= rx0 || ry1 <= ry0) {
+				return;
+			}
+			for (int y = ry0; y < ry1; ++y) {
+				auto* row = force_color.data() +
+				            static_cast<size_t>(y - by0) * box_width;
+				std::fill(row + (rx0 - bx0), row + (rx1 - bx0), color);
+			}
+		};
+		// 窗口内"与底图不同、且是纸色"的最常见颜色，就是这个对话框的纸面。
+		// 抖动填充下它一定存在；取样步长 2 已足够，开销与窗口面积成正比。
+		const auto window_paper = [&](const WindowRect& w) -> uint32_t {
+			std::array<uint32_t, 8> colors = {};
+			std::array<int, 8> counts      = {};
+			int used = 0;
+			const int x0 = std::max(bx0, w.x);
+			const int y0 = std::max(by0, w.y);
+			const int x1 = std::min(bx1, w.x + w.width);
+			const int y1 = std::min(by1, w.y + w.height);
+			for (int y = y0; y < y1; y += 2) {
+				const auto* srow = source + static_cast<size_t>(y) * source_width;
+				const auto* rrow =
+				        &frame_reference_low[static_cast<size_t>(y) * VgaWidth];
+				const auto* vrow =
+				        &frame_reference_valid[static_cast<size_t>(y) * VgaWidth];
+				for (int x = x0; x < x1; x += 2) {
+					if (vrow[x] == 0) {
+						continue;
+					}
+					const uint32_t c = srow[x] & 0x00ffffffu;
+					if (c == (rrow[x] & 0x00ffffffu) || !style_paper_like(c)) {
+						continue;
+					}
+					int i = 0;
+					while (i < used && colors[i] != c) {
+						++i;
+					}
+					if (i == used) {
+						if (used >= static_cast<int>(colors.size())) {
+							continue;
+						}
+						colors[used] = c;
+						counts[used] = 0;
+						++used;
+					}
+					++counts[i];
+				}
+			}
+			int best = -1;
+			for (int i = 0; i < used; ++i) {
+				if (best < 0 || counts[i] > counts[best]) {
+					best = i;
+				}
+			}
+			return best < 0 ? 0u : colors[best];
+		};
+		const auto fill_rect = [&](std::vector<uint8_t>& mask, int rx0, int ry0,
+		                           int rx1, int ry1, const uint8_t marker) {
+			rx0 = std::max(bx0, rx0);
+			ry0 = std::max(by0, ry0);
+			rx1 = std::min(bx1, rx1);
+			ry1 = std::min(by1, ry1);
+			if (rx1 <= rx0 || ry1 <= ry0) {
+				return;
+			}
+			for (int y = ry0; y < ry1; ++y) {
+				auto* row =
+				        mask.data() + static_cast<size_t>(y - by0) * box_width;
+				std::fill(row + (rx0 - bx0), row + (rx1 - bx0), marker);
+			}
+		};
+		for (size_t i = 0; i < window_rect_count; ++i) {
+			const auto& window = window_rects[i];
+			if (window.lost_frames != 0) {
+				continue;
+			}
+			if (frame_base_known && window.batch < frame_base_batch) {
+				continue;
+			}
+			if (window_occludes_valid && window_occludes[i] == 0) {
+				continue;
+			}
+			if (rect_is_portrait_frame(window.x, window.y, window.width,
+			                           window.height)) {
+				continue;
+			}
+			const uint32_t paper = window_paper(window);
+			fill_rect(force_low, window.x, window.y, window.x + window.width,
+			          window.y + window.height, 2);
+			if (paper != 0) {
+				fill_color(window.x, window.y, window.x + window.width,
+				           window.y + window.height, paper);
+			}
+		}
+		for (const auto& cell : text_cells) {
+			// 只采信当前画面仍能读到的字格。text_cells 会跨帧保留记录，
+			// 退出建筑 / 关闭菜单后若继续拿旧记录强制恢复，那一块就会永远
+			// 被钉在低清上。
+			if (!cell.seen_this_frame || cell.x < 440) {
+				continue;
+			}
+			const int cx0 = static_cast<int>(cell.x);
+			const int cy0 = static_cast<int>(cell.y) + ContentYOffset;
+			fill_rect(override_keep, cx0, cy0, cx0 + TextGlyphWidth,
+			          cy0 + TextGlyphHeight, 1);
+		}
+		// 菜单正在逐带绘制时，窗口可能还没登记完整；当前写入图就是最直接
+		// 的窗口证据。右侧正在写入的格子立即纳入恢复，顶部那一小条不用再
+		// 等下一批静止后才被覆盖，因此快速切窗也不会在顶边留下穿透。
+		for (int wy = 0; wy < WindowWriteRows; ++wy) {
+			const auto* row = vga_write_accum.data() + wy * WindowWriteColumns;
+			for (int wc = 0; wc < WindowWriteColumns; ++wc) {
+				if (row[wc] == 0 || wc * 8 < 440) {
+					continue;
+				}
+				fill_rect(force_low, wc * 8, wy, wc * 8 + 8, wy + 1, 1);
+			}
+		}
+	}
+	const bool have_force = !force_low.empty();
+	const bool have_override = !override_keep.empty();
+	const bool have_color = !force_color.empty();
+	for (int y = by0; y < by1; ++y) {
+		const uint32_t* src_row =
+		        source + static_cast<size_t>(y) * source_width;
+		const auto* keep_row = art_kept.data() +
+		                       static_cast<size_t>(y - by0) * box_width;
+		const auto* valid_row =
+		        &frame_reference_valid[static_cast<size_t>(y) * VgaWidth];
+		const auto* ref_row =
+		        &frame_reference_low[static_cast<size_t>(y) * VgaWidth];
+		const auto* map_keep_row =
+		        &frame_map_keep[static_cast<size_t>(y) * VgaWidth];
+		const auto* hd_art_row =
+		        &frame_hd_art[static_cast<size_t>(y) * VgaWidth];
+		uint32_t* dst_rows[HdScale] = {};
+		for (int dy = 0; dy < HdScale; ++dy) {
+			dst_rows[dy] = destination +
+			               (static_cast<size_t>(y) * HdScale + dy) *
+			                       destination_pitch;
+		}
+		const auto* force_row =
+		        have_force ? force_low.data() +
+		                             static_cast<size_t>(y - by0) * box_width
+		                   : nullptr;
+		const auto* override_row =
+		        have_override ? override_keep.data() +
+		                                static_cast<size_t>(y - by0) * box_width
+		                      : nullptr;
+		const auto* color_row =
+		        have_color ? force_color.data() +
+		                             static_cast<size_t>(y - by0) * box_width
+		                   : nullptr;
+		for (int x = bx0; x < bx1; ++x) {
+			const bool forced = force_row != nullptr && force_row[x - bx0] != 0;
+			const bool dialog_pixel =
+			        force_row != nullptr && force_row[x - bx0] == 2;
+			const bool same_reference =
+			        valid_row[x] != 0 &&
+			        (src_row[x] & 0x00ffffffu) ==
+			                (ref_row[x] & 0x00ffffffu);
+			const bool overridden =
+			        override_row != nullptr && override_row[x - bx0] != 0;
+			// 真实窗口 / 当前写入区无条件退回游戏像素，包括 src == 参考的
+			// 地方。穿透的原底图文字正是在这种"游戏没改写参考像素"的位置
+			// 被保留下来的；菜单还在时不能再靠颜色或参考相等保留高清。
+			if (!forced) {
+				// 参考缺失：这一格不在底图快照覆盖范围内，无从判断游戏有没有
+				// 重画，保留第1层已经画好的高清。
+				if (valid_row[x] == 0) {
+					continue;
+				}
+				// 非强制区与参考底图相同：高清保留。当前文字格也走这条，
+				// 所以关闭菜单 / 退出建筑后不会被旧文字格一直钉在低清。
+				if (same_reference) {
+					continue;
+				}
+			}
+			// 底图自己在动（海面波浪、调色板轮转）：是底图而不是窗口内容。
+			// 全屏恢复模式下不再采信。建筑内真实窗口、当前写入与文字格都
+			// 跳过 map_keep，因为它会把覆盖物纸色误当成底图保留下来。
+			if (!restore_whole_frame && !forced && !overridden &&
+			    map_keep_row[x] != 0) {
+				continue;
+			}
+			// 内景小画等整块高清美术：必须保留，不能退回 4 倍原始像素。
+			if (hd_art_row[x] != 0) {
+				continue;
+			}
+			// 六固定头像本体与装饰外框是游戏美术，悬停 / 选中重画外框时
+			// 不能被写追踪的包围盒顺手改回 4 倍原始像素。
+			if (keep_row[x - bx0] != 0) {
+				continue;
+			}
+			uint32_t color = src_row[x] & 0x00ffffffu;
+			if (dialog_pixel && same_reference) {
+				// 菜单纸面是抖动填充，会漏掉底图原有的字形像素；这些像素与
+				// 参考完全相同，直接抄 source 就会把繁体旧字带进菜单。
+				// 优先用该窗口预先算好的纸色（与抖动相位无关）；没有时再
+				// 就近找本帧新画出来的纸色，绝不把旧底图原像素抄回来。
+				uint32_t paper = color_row != nullptr ? color_row[x - bx0] : 0;
+				if (paper == 0) {
+					for (int distance = 1; distance <= 12 && paper == 0;
+					     ++distance) {
+						for (int direction = -1; direction <= 1; direction += 2) {
+							const int nx = x + direction * distance;
+							if (nx < bx0 || nx >= bx1) {
+								continue;
+							}
+							const uint32_t candidate = src_row[nx] & 0x00ffffffu;
+							if (candidate == (ref_row[nx] & 0x00ffffffu) ||
+							    !style_paper_like(candidate)) {
+								continue;
+							}
+							paper = candidate;
+							break;
+						}
+					}
+				}
+				if (paper == 0) {
+					continue;
+				}
+				color = paper;
+			}
+			for (int dy = 0; dy < HdScale; ++dy) {
+				uint32_t* out = dst_rows[dy] +
+				        static_cast<size_t>(x) * HdScale;
+				out[0] = color;
+				out[1] = color;
+				out[2] = color;
+				out[3] = color;
 			}
 		}
 	}
@@ -13541,13 +14689,14 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 	if (source_width == VgaWidth && source_height == VgaHeight) {
 		window_update(source, source_width, source_height);
 		plan_layer_claims(source, source_width);
+		detect_dialogs_by_style(source, source_width, source_height);
 	}
 
 	// 建筑内景小画（方案 B）：只在画面确实是那张图时替换成 4 倍平滑版本。
 	if (source_width == VgaWidth && source_height == VgaHeight) {
-		hd_art_mask.fill(0);
 		frame_map_keep.fill(0);
 		frame_reference_valid.fill(0);
+		frame_hd_art.fill(0);
 		// 指针掩码不再整屏清零：上一帧登记过的像素逐个还原，成本与箭头
 		// 像素数成正比，而不是 640x400。
 		for (const auto index : pointer_notes) {
@@ -13557,6 +14706,8 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		frame_used_direct_paste = false;
 		// 遮挡判定由本帧绘制重新给出；没给出前按"都遮挡"处理（旧行为）。
 		window_occludes_valid = false;
+		// 资料框纸面也由本帧底图绘制重算；底图没认出来时不能沿用上一帧。
+		profile_dialog_paper_on_screen = false;
 		draw_scene_pictures(source, source_width, destination,
 		                    destination_stride);
 	}
@@ -13688,10 +14839,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			if (scene != sea2_scene) {
 				const bool in_building =
 				        scene == Sea2Scene::Port && scene_in_building;
-				diag("SEA2HD: SCENE=%s%s frame=%u since_black=%u",
-				     scene_name(scene), in_building ? " (building)" : "",
-				     static_cast<unsigned>(composite_count),
-				     static_cast<unsigned>(frames_since_black));
 				sea2_scene = scene;
 				scene_building_reported = in_building;
 				// 港口定案后继续找 30 帧内景，找不到就稳定为港口。
@@ -13742,9 +14889,13 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 	if (portrait_scene_active && !scene_cursor_suppressed) {
 		scene_cursor_suppressed = true;
 		MOUSEDOS_SuppressCursorUntilMove();
-		diag("HIDE pointeractive frame=%u", composite_count);
 	}
 
+	// 窗口恢复只会保护"这一帧真的画上了高清"的立绘，所以每帧先全部清空，
+	// 下面真正绘制的再置位。
+	for (auto& command : draw_commands) {
+		command.painted_last = false;
+	}
 	for (auto it = draw_commands.begin(); it != draw_commands.end(); ++it) {
 		// Each portrait box is followed by exactly one of the two algorithms for
 		// its whole life: the six fixed boxes of the character selection screen
@@ -13765,6 +14916,12 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		const auto* asset = get_kao64_asset(command.entry);
 		if (!asset) {
 			continue;
+		}
+		it->painted_last = true;
+		if (!is_scene_portrait_box(command) &&
+		    command.x == ProfileDialogPortraitX &&
+		    command.y == ProfileDialogPortraitY) {
+			profile_dialog_paint_frame = composite_count;
 		}
 
 		// A screen fade dims the game's own pixels, and the artwork has to follow
@@ -13854,16 +15011,21 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				                  blend_channel(r, db, alpha)};
 			}
 		}
-		// 立绘已经画上去了：记下来，窗口矩形恢复像素时不能把这整块改回 4x。
-		mark_hd_art(command.x, command.y + ContentYOffset, Kao64Width,
-		            Kao64Height);
 	}
 
 	// 第2层窗口覆盖：所有比窗口低层的 HD（第1层底图、第2层立绘、素材）都已
 	// 画完，这里把窗口真正重画过的格子退回游戏原像素，窗口一定压住低层。
 	if (source_width == VgaWidth && source_height == VgaHeight) {
+		// 整屏框体恢复只在真正的港口界面用：那时整屏就是这个框体。建筑内虽然
+		// 也判成 Port（同一套框体 + 内景 + 面板叠在一起），但整屏逐像素退回
+		// 会把框体高清图（含已烘焙的标签）擦成低清原字。建筑内只恢复游戏真正
+		// 重画过的窗口即可。
 		window_restore_pixels(source, source_width, source_height,
-		                      destination, destination_stride);
+		                      destination, destination_stride,
+		                      sea2_scene == Sea2Scene::Port &&
+		                              !scene_in_building,
+		                      sea2_scene == Sea2Scene::Port &&
+		                              scene_in_building);
 	}
 
 	// 第3层：主菜单与计算器。计算器（整块位图窗口）必须画在第2层窗口与
@@ -13971,25 +15133,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 							continue;
 						}
 					}
-					// 对话框、窗口只压住了这一格的一部分：露出来的笔画和纸面
-					// 仍然能把字确认下来，画完高清后再把面板像素贴回去。
-					uint32_t overlay_ink = 0;
-					uint32_t overlay_bg  = 0;
-					uint16_t overlay_rows = 0;
-					if (identify_text_cell_partly_covered(
-					            source, source_width, cell.x, cell.y, cell.mask,
-					            overlay_bg, overlay_ink, &overlay_rows)) {
-						cell.background      = overlay_bg;
-						cell.ink             = overlay_ink;
-						cell.screen_ink      = overlay_ink;
-						cell.row_mask        = overlay_rows;
-						cell.misses          = 0;
-						cell.seen_this_frame = true;
-						cell.seen_last_frame = true;
-						cell.verified        = true;
-						++seen_now;
-						continue;
-					}
 				}
 				// Under the pointer a failure says nothing: the cell itself is
 				// hidden. Anywhere else the glyph really is gone, and a few such
@@ -14037,107 +15180,18 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				}
 			}
 		}
-		// 诊断：统计这一帧真正画到左右面板上的汉字格，用来确认建筑内
-		// 面板美术字是否是文字管线重画盖掉的。
-		int panel_text_left  = 0;
-		int panel_text_right = 0;
-		unsigned sample_lx = 0, sample_ly = 0, sample_lrec = 0;
-		unsigned sample_rx = 0, sample_ry = 0, sample_rrec = 0;
 		for (auto& cell : text_cells) {
-			uint16_t record     = 0;
-			uint32_t background = 0;
-			uint32_t ink        = 0;
-			int identified      = 0;
-			if (cell.seen_this_frame) {
-				record     = cell.record;
-				background = cell.background;
-				ink        = cell.ink;
-				identified = 1;
-			} else if (cell.known && cell.verified && have_pointer &&
-			           pointer_over_text_cell(cell.x, cell.y,
-			                                  TextPointerMargin)) {
-				// 网点字被指针压住时自己的可见笔画可能太少，认不出来。同一行
-				// 上只要有别的格子在这一帧被读成网点字，就说明当前画面上这
-				// 一行确实是网点文字，可以放宽笔画门槛再验一次。这个证据只在
-				// 本帧有效，换画面后那一行读不出来，这里也就不会画。
-				bool line_is_stipple = false;
-				for (const auto& other : text_cells) {
-					if (&other != &cell && other.seen_this_frame &&
-					    other.stipple &&
-					    std::abs(static_cast<int>(other.y) -
-					             static_cast<int>(cell.y)) <= 1) {
-						line_is_stipple = true;
-						break;
-					}
-				}
-				if (line_is_stipple) {
-					uint32_t stipple_ink = 0;
-					uint32_t stipple_bg  = 0;
-					int stipple_phase    = 0;
-					if (identify_text_cell_stipple(source, source_width,
-					                               cell.x, cell.y, cell.mask,
-					                               have_pointer,
-					                               static_cast<int>(pointer_x),
-					                               static_cast<int>(pointer_y),
-					                               stipple_ink, stipple_bg,
-					                               &stipple_phase, 1)) {
-						record             = cell.record;
-						background         = stipple_bg;
-						ink                = stipple_display_gray(stipple_ink,
-						                                          stipple_bg);
-						cell.screen_ink    = stipple_ink;
-						cell.stipple_phase = static_cast<uint8_t>(stipple_phase);
-						cell.stipple       = true;
-						identified         = 4;
-					}
-				}
-				if (identified == 0) {
-					// A cell the pointer hides cannot name its own character any
-					// more, but the rest of its line can: one line is painted
-					// with one ink and one paper. The closest cell of the same
-					// line that was read this frame supplies both.
-					TextCell* mate    = nullptr;
-					int mate_distance = 0;
-					for (auto& other : text_cells) {
-						if (&other == &cell || !other.seen_this_frame ||
-						    std::abs(static_cast<int>(other.y) -
-						             static_cast<int>(cell.y)) > 1) {
-							continue;
-						}
-						const int distance = std::abs(
-						        static_cast<int>(other.x) -
-						        static_cast<int>(cell.x));
-						if (mate && distance >= mate_distance) {
-							continue;
-						}
-						if (!text_cell_matches_colors(source, source_width,
-						                              cell.x, cell.y, cell.mask,
-						                              other.background,
-						                              other.ink)) {
-							continue;
-						}
-						mate          = &other;
-						mate_distance = distance;
-					}
-					if (mate) {
-						record     = cell.record;
-						background = mate->background;
-						ink        = mate->ink;
-						identified = 3;
-					} else if (identify_text_cell_while_covered(source, source_width,
-					                                            cell.x, cell.y,
-					                                            cell.mask, background,
-					                                            ink)) {
-						// No readable neighbour: the pixels still have to name
-						// the ink and the paper on their own.
-						record     = cell.record;
-						identified = 2;
-					}
-				}
-			}
-			if (identified == 0) {
+			// 底图里的文字不再作为"已烘焙文字"特殊识别：它可能只是原图中的
+			// 图画，不能据此跳过正常的遮挡核对与文字重画。
+			// 只重画当前帧完整识别出来的文字。任何"被窗口/指针盖住后，再
+			// 根据残余笔画认旧字并重画"的退路都删除：底层面板的图形文字一旦
+			// 被菜单遮住，就绝不能再借这些路径画回菜单上。
+			if (!cell.seen_this_frame) {
 				continue;
 			}
+			const uint16_t record = cell.record;
+			const uint32_t background = cell.background;
+			const uint32_t ink        = cell.ink;
 			const auto display_record = patched_text_record(cell, record);
 			// 文字一律整格画成高清，然后把不属于文字的像素（对话框、按钮、
 			// 指针）按"这里本该是什么颜色"逐像素原样贴回，面板就压在最上层。
@@ -14145,23 +15199,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			                                  background, ink, destination,
 			                                  destination_stride,
 			                                  static_cast<uint16_t>(0xffffu));
-			if (drawn) {
-				if (cell.x < 96) {
-					if (panel_text_left == 0) {
-						sample_lx   = cell.x;
-						sample_ly   = cell.y;
-						sample_lrec = display_record;
-					}
-					++panel_text_left;
-				} else if (cell.x >= 480) {
-					if (panel_text_right == 0) {
-						sample_rx   = cell.x;
-						sample_ry   = cell.y;
-						sample_rrec = display_record;
-					}
-					++panel_text_right;
-				}
-			}
 			// The tile covers the whole cell, so the pointer has to be put
 			// back on top of it. Only pixels that carry neither the ink nor
 			// the background are touched, so a cell the pointer merely passes
@@ -14184,11 +15221,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			}
 		}
 		if (composite_count % 60 == 0) {
-			diag("PANELTEXT building=%d L=%d(%u,%u,%u) R=%d(%u,%u,%u) cells=%u frame=%u",
-			     scene_in_building ? 1 : 0, panel_text_left, sample_lx,
-			     sample_ly, sample_lrec, panel_text_right, sample_rx, sample_ry,
-			     sample_rrec, static_cast<unsigned>(text_cells.size()),
-			     static_cast<unsigned>(composite_count));
 		}
 		// Numerals are a separate path and a separate cell size, so they are
 		// painted last and always win over the Han text around them. A cell
@@ -14203,7 +15235,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		// but only while the visible rest still agrees with them.
 		int ascii_seen     = 0;
 		int ascii_vanished = 0;
-		int ascii_painted  = 0;
 		for (auto& cell : ascii_cells) {
 			cell.seen_this_frame = false;
 			const bool covered   = have_pointer &&
@@ -14330,60 +15361,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			int open_total  = 0;
 			int stamp_count = 0;
 			uint16_t clean_rows = 0xffff;
-			// 诊断：把这一格这一帧的判定结果写下来，只在结果变化时写一条，
-			// 掉一次高清只会留下一条 why=... 和恢复时的一条 why=ok。
-			const auto note = [&]() {
-				if (reason == cell.log_reason) {
-					return;
-				}
-				cell.log_reason = static_cast<uint8_t>(reason);
-				int marked = 0;
-				int in_box = 0;
-				for (int row = 0; row < AsciiGlyphHeight; ++row) {
-					const int y_fb = static_cast<int>(cell.y) + ContentYOffset +
-					                 row;
-					for (int col = 0; col < AsciiGlyphWidth; ++col) {
-						if ((keep[row] & (0x80u >> col)) == 0) {
-							continue;
-						}
-						++marked;
-						if (have_pointer &&
-						    inside_pointer_box(static_cast<int>(cell.x) + col,
-						                       y_fb,
-						                       static_cast<int>(pointer_x),
-						                       static_cast<int>(pointer_y))) {
-							++in_box;
-						}
-					}
-				}
-				const char* why = "ok";
-				switch (reason) {
-				case 1: why = "full"; break;
-				case 2: why = "nocover"; break;
-				case 3: why = "nocolor"; break;
-				case 4: why = "mismatch"; break;
-				case 5: why = "open"; break;
-				case 6: why = "stamp"; break;
-				case 7: why = "drawfail"; break;
-				case 8: why = "row"; break;
-				default: break;
-				}
-				diag("ASCIIHD why=%s x=%u y=%u d=%u seen=%d cval=%d miss=%d "
-				     "ovl=%d hp=%d px=%d py=%d cov=%d ink=%06X bg=%06X "
-				     "mkd=%d inbox=%d oi=%d op=%d ot=%d stamp=%d rows=%04X",
-				     why, static_cast<unsigned>(cell.x),
-				     static_cast<unsigned>(cell.y),
-				     static_cast<unsigned>(cell.digit),
-				     cell.seen_this_frame ? 1 : 0, cell.colors_valid ? 1 : 0,
-				     static_cast<int>(cell.misses),
-				     cell.has_overlay ? 1 : 0, have_pointer ? 1 : 0,
-				     static_cast<int>(pointer_x),
-				     static_cast<int>(pointer_y), covered ? 1 : 0,
-				     static_cast<unsigned>(cell.ink),
-				     static_cast<unsigned>(cell.background), marked, in_box,
-				     open_ink, open_paper, open_total, stamp_count,
-				     static_cast<unsigned>(clean_rows));
-			};
 			int foreign_in_box  = 0;
 			int foreign_out_box = 0;
 			const bool fully_covered = ascii_cell_cover_mask(
@@ -14439,7 +15416,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			}
 			if (fully_covered && !pointer_only) {
 				reason = 1;
-				note();
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
@@ -14466,7 +15442,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 					// again. The buffer keeps last frame's tile, so the frame
 					// has to be rebuilt once to take the ghost number off
 					// the screen.
-					note();
 					if (cell.drawn) {
 						cell.drawn    = false;
 						frame_rebuild = true;
@@ -14479,7 +15454,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			// 对话框纸面上。
 			if (clean_rows == 0) {
 				reason = 8;
-				note();
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
@@ -14499,7 +15473,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			if (!pointer_only &&
 			    (open_ink < AsciiMinOpenInk || open_paper < AsciiMinOpenPaper)) {
 				reason = 5;
-				note();
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
@@ -14507,8 +15480,7 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				continue;
 			}
 			cell.drawn = true;
-			++ascii_painted;
-			const bool drew = draw_ascii_digit(
+			draw_ascii_digit(
 			        cell, cell.background, cell.ink, destination,
 			        destination_stride, keep.data());
 			restore_ascii_covered_pixels(source, source_width, destination,
@@ -14522,22 +15494,6 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				                             cell.background, cell.ink, true,
 				                             &stamp_count);
 			}
-			if (!drew) {
-				reason = 7;
-			} else if (stamp_count >= 64) {
-				reason = 6;
-			}
-			note();
-		}
-		// 诊断：画出来的数字个数一变就记一条，用来区分"判定把它掉了"和
-		// "根本没走到这条路径"（格子没登记，或这一帧压根没重合成）。
-		static int ascii_painted_last = -1;
-		if (ascii_painted != ascii_painted_last) {
-			ascii_painted_last = ascii_painted;
-			diag("ASCIIFRAME cells=%d painted=%d hp=%d px=%d py=%d",
-			     static_cast<int>(ascii_cells.size()), ascii_painted,
-			     have_pointer ? 1 : 0, static_cast<int>(pointer_x),
-			     static_cast<int>(pointer_y));
 		}
 	}
 	// 第三层：是/否选择框。它压在所有对话框/窗口/立绘/文字之上，只让最后
@@ -14587,3 +15543,5 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 	// 下一帧里那些格子已经不再请求，所以最多只多合成一帧。
 	frame_dirty = frame_rebuild;
 }
+
+#pragma endregion

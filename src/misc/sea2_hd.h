@@ -55,6 +55,10 @@ void SEA2_HD_SetAutoEnter(bool enabled);
 bool SEA2_HD_TrySkipPasswordKey(uint16_t& key);
 bool SEA2_HD_IsActive();
 bool SEA2_HD_NeedsFrame();
+// 静态帧节流：源帧与上一帧完全一致时返回 false，调用方跳过本帧的整帧
+// 合成与纹理上传（见 sea2_hd.cpp 的 SEA2_HD_WantsFrame）。
+bool SEA2_HD_WantsFrame(const uint32_t* source, int source_width,
+                        int source_height);
 void SEA2_HD_AdvanceFrame();
 void SEA2_HD_NotifyProgramExecuted(uint16_t pspseg, uint16_t loadseg,
                                    const char* canonical_name);
@@ -71,11 +75,5 @@ void SEA2_HD_Composite(const uint32_t* source, int source_width, int source_heig
 extern bool sea2_hd_vga_write_trace;
 void SEA2_HD_NoteVgaWrite(uint32_t planar_offset, uint8_t plane_mask,
                           uint16_t cs, uint16_t ip);
-
-// Reconnaissance switch: while tracing, save the 640x480 frame buffer as a PNG
-// every N frames (0 turns it off) so a screen can be looked at next to the
-// trace log.
-void SEA2_HD_SetFrameDump(int interval);
-void SEA2_HD_DumpFrame(const void* pixels, int pitch, int width, int height);
 
 #endif
