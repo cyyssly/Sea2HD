@@ -388,6 +388,19 @@ KAO/portraits/%03u.png      // u = entry，0..255
 - `draw_ascii_digit`（`4702`）
 - 面板数字扫描：`scan_panel_digits`（`7118`），区域表 `PanelScanRegions`（`7098`）
 
+#### 数字属于窗口，不属于"被窗口遮挡"（2026-12-14）
+
+同一扇窗口里的汉字从不因为面板重画而掉回低清，数字曾经会。根因是数字通道比文字多了一层"窗口遮挡"判定，而它只比 `order`，分不清**"我画在窗口里"**和**"窗口压在我上面"**：列表面板被重画（移动光标、刷新）后把 `order` 刷新到更晚，整块日期列就被判成"被盖住"，`identify_ascii_cell` 弃权全部像素 → `colors_valid = false` → 数字停画。
+
+现在两条通道的判断层一致：
+
+- 文字：遮挡只认登记遮挡矩形（`identify_text_cell_partly_covered` 的 `rect_abstained`），像素仍与记住的字形吻合就 `verified`，不查窗口表。
+- 数字：`ascii_window_occluded()` 只把"跨在格子边界上、比这一格画得更晚"的窗口算作遮挡；**完整包住这一格的窗口是它的承载面板**，面板重画刷新 `order` 也不会遮住自己的内容。识别（`identify_ascii_cell` 的 `occluded`）与绘制阶段的 `keep` 掩码都走这一个判据。
+
+另一条相关规则：`!seen_this_frame` 不再直接停画。静止画面（读档列表、港口面板）画完一遍后游戏不再重绘，旧逻辑"没被指针盖住就判失效"会让数字在零点几秒后全部掉回 4 倍原像素；现在先用 `ascii_cell_visible_matches` 核对像素是否仍是这个数字，再决定画不画。
+
+排查用探针：`ASCIISKIP`（`reason=1` 整格异物 / `2` 未重画 / `3` 颜色未验证 / `4` 可见像素不符 / `5` 露出的笔画或纸色不足 / `8` 无干净行）与 `ASCIICNT`（每 30 帧登记数与认出数），均受 `sea2_trace_on` 门控、每帧限流。
+
 ### 6.4 简繁转换
 
 `sea2_glyph_map.h`（701 行）是**繁体 → 简体**的映射表：
@@ -1156,6 +1169,7 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 - `sea2hd/tools/kao48_repaint.py` 未接入运行时（§11.3）。
 - PORTMAP 约 20 个函数 + 常量群编译进二进制但永不执行（§11.1）。
 - 部署根有大量 `.bak` 文件与诊断 `.txt` / `.log` 转储（§13.4），按 §14.10 的纪律应清掉。
+- `ASCIISKIP` / `ASCIICNT` 探针（§6.3，`ascii_skip_trace`）是定位读档界面数字掉低清时加的临时取证，问题已修复；与窗口识别埋点一并保留，清理时同批处理。
 
 ### 15.3 未修完的已知缺陷
 

@@ -37,6 +37,11 @@
 // 文件后半段，这里先给出声明，供前半段的数字识别使用。
 bool sea2_hd_window_covers(int x, int y, uint32_t order);
 
+// 数字格是否被"跨在格子上、比它晚画的窗口"盖住。承载它的窗口不算遮挡
+// （数字是窗口的内容）。实现在窗口模块里，那里才有窗口表。
+bool ascii_window_occluded(int x_fb, int y_fb, int cell_x, int cell_y,
+                           uint32_t cell_order);
+
 // 追踪转储（sea2_*.txt）统一写到 tools/traces/，避免散落在运行目录（项目根）下。
 std::FILE* sea2_trace_fopen(const char* name, const char* mode)
 {
@@ -1049,6 +1054,31 @@ bool colour_close(const uint32_t a, const uint32_t b)
 // 可能来自指针。这是唯一能把"指针盖住"和"别的东西盖住"分开的判据 —— 指针的
 // 描边和实心箭尾用的就是面板墨色、纸色那几个值，只看颜色永远分不出来。
 // 返回 true 表示整格 128 个像素全被异色像素盖住。
+// 临时取证（查"读档界面数字掉低清"后删除）：ASCII 数字格为什么没有画高清。
+// 每个失败原因每帧最多记 20 条、全程最多 800 条，避免拖慢帧率、写爆日志。
+void ascii_skip_trace(const int x, const int y, const int digit,
+                      const int reason, const int open_ink,
+                      const int open_paper, const bool covered,
+                      const bool fully_covered)
+{
+	static unsigned long long frame = ~0ull;
+	static int in_frame              = 0;
+	static int total                 = 0;
+	if (sea2_hd_frame_index != frame) {
+		frame    = sea2_hd_frame_index;
+		in_frame = 0;
+	}
+	if (in_frame >= 20 || total >= 800) {
+		return;
+	}
+	++in_frame;
+	++total;
+	sea2_trace_event("ASCIISKIP x=%d y=%d digit=%d reason=%d ink=%d paper=%d"
+	                 " covered=%d fully=%d",
+	                 x, y, digit, reason, open_ink, open_paper,
+	                 covered ? 1 : 0, fully_covered ? 1 : 0);
+}
+
 bool ascii_cell_cover_mask(const uint32_t* source, const int source_width,
                            const AsciiCell& cell, const bool have_pointer,
                            const int pointer_x, const int pointer_y,
@@ -4664,7 +4694,13 @@ bool identify_ascii_cell(const uint32_t* source, const int source_width,
 		// 按 order 判断一层：比这一格晚画、且仍然有效的窗口同样算作遮挡。
 		// 这样数字被对话框压住一半时，只有露出来的部分参与识别，和文字格
 		// 的处理一致，不会因为"露出的笔画显示纸色"而整格掉回低清。
-		if (sea2_hd_window_covers(x_fb, y_fb, cell.order)) {
+		//
+		// 数字和同一扇窗口里的文字一样，是窗口的内容，不是被窗口盖住的东西：
+		// 承载它的面板被重画、刷新了 order，也不能反过来遮住自己里面的数字。
+		// 只有跨在格子上、比这一格画得更晚的窗口才算遮挡（ascii_window_occluded）。
+		if (ascii_window_occluded(x_fb, y_fb,
+		                          static_cast<int>(cell.x),
+		                          static_cast<int>(cell.y), cell.order)) {
 			return true;
 		}
 		return false;
@@ -13846,6 +13882,37 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	return WindowAccept::Registered;
 }
 
+// 数字是不是被"盖住"了。数字和同一扇窗口里的文字一样，是这扇窗口的**内容**，
+// 不是被窗口遮挡的东西：凡是完整包住这一格的窗口都是它的承载面板（列表面板、
+// 对话框里嵌的数字栏……），承载面板被重画、刷新了 order，也不能反过来遮住
+// 自己里面的数字。只有跨在格子边界上、比这一格画得更晚的窗口（压上来的
+// 对话框、菜单）才算盖住。这和文字走的"部分遮挡只认登记遮挡矩形"是同一层。
+bool ascii_window_occluded(const int x_fb, const int y_fb, const int cell_x,
+                           const int cell_y, const uint32_t cell_order)
+{
+	const int cy = cell_y + ContentYOffset;
+	for (size_t i = 0; i < window_rect_count; ++i) {
+		const auto& window = window_rects[i];
+		if (window.order <= cell_order) {
+			continue;
+		}
+		if (x_fb < window.x || x_fb >= window.x + window.width ||
+		    y_fb < window.y || y_fb >= window.y + window.height) {
+			continue;
+		}
+		const bool carries =
+		        window.x <= cell_x && window.y <= cy &&
+		        window.x + window.width >= cell_x + AsciiGlyphWidth &&
+		        window.y + window.height >= cy + AsciiGlyphHeight;
+		if (carries) {
+			// 承载这一格的窗口：是它的层，不是压在上面的东西。
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
+
 bool window_covered_by_newer(const int x, const int y, const uint32_t order,
                              const uint32_t batch)
 {
@@ -16209,6 +16276,13 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				ascii_panel_valid = true;
 			}
 		}
+		// 临时取证（查"读档界面数字掉低清"后删除）：这一帧登记了多少数字格、
+		// 认出来多少。ASCIISKIP 一条都没有时，用它判断是"没登记"还是"都画了"。
+		if (sea2_hd_frame_index % 30 == 0) {
+			sea2_trace_event("ASCIICNT cells=%d seen=%d vanished=%d",
+			                 static_cast<int>(ascii_cells.size()),
+			                 ascii_seen, ascii_vanished);
+		}
 		// Several readable numbers gone at once means the screen was replaced.
 		// Everything that cannot be read right now then loses its trust, the
 		// cell the pointer happens to hide included, so a record from the
@@ -16266,9 +16340,12 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 						if (keep[row] & (0x80u >> col)) {
 							continue;
 						}
-						if (sea2_hd_window_covers(
+						// 承载这一格的面板就是它的层，不算遮挡；只有跨在格子上、
+						// 更晚出现的窗口才把这些像素标成"被盖住"。
+						if (ascii_window_occluded(
 						            static_cast<int>(cell.x) + col, y_fb,
-						            cell.order)) {
+						            static_cast<int>(cell.x),
+						            static_cast<int>(cell.y), cell.order)) {
 							keep[row] = static_cast<uint8_t>(
 							        keep[row] | (0x80u >> col));
 						}
@@ -16290,6 +16367,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			}
 			if (fully_covered && !pointer_only) {
 				reason = 1;
+				ascii_skip_trace(static_cast<int>(cell.x),
+				                 static_cast<int>(cell.y),
+				                 static_cast<int>(cell.digit), reason,
+				                 open_ink, open_paper, covered,
+				                 fully_covered);
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
@@ -16297,9 +16379,13 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				continue;
 			}
 			if (!cell.seen_this_frame) {
-				if (!covered) {
-					reason = 2;
-				} else if (!cell.colors_valid) {
+				// 游戏这一帧没有重新画这一格，不等于这一格已经不在屏幕上。
+				// 静止画面（读档列表、港口面板）画完一遍之后游戏就不再重绘，
+				// 原来"没被指针盖住就停画"会让这些数字在零点几秒后全部掉回
+				// 4 倍原像素。这里改用逐像素可见性判定：露出的像素仍然主要
+				// 是这个数字的墨色/纸色就继续画高清；换屏、换成别的图形或
+				// 颜色对不上时才停画。高亮行的墨/纸互换也由它处理。
+				if (!cell.colors_valid) {
 					reason = 3;
 				} else if (!ascii_cell_visible_matches(source, source_width,
 				                                       cell,
@@ -16310,6 +16396,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 					reason = 4;
 				}
 				if (reason != 0) {
+					ascii_skip_trace(static_cast<int>(cell.x),
+					                 static_cast<int>(cell.y),
+					                 static_cast<int>(cell.digit), reason,
+					                 open_ink, open_paper, covered,
+					                 fully_covered);
 					// The cell may hold other artwork by now, or too little
 					// of it is left to tell. It only stops being painted, so
 					// it comes back as soon as its own bitmap is on screen
@@ -16328,6 +16419,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			// 对话框纸面上。
 			if (clean_rows == 0) {
 				reason = 8;
+				ascii_skip_trace(static_cast<int>(cell.x),
+				                 static_cast<int>(cell.y),
+				                 static_cast<int>(cell.digit), reason,
+				                 open_ink, open_paper, covered,
+				                 fully_covered);
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
@@ -16347,6 +16443,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			if (!pointer_only &&
 			    (open_ink < AsciiMinOpenInk || open_paper < AsciiMinOpenPaper)) {
 				reason = 5;
+				ascii_skip_trace(static_cast<int>(cell.x),
+				                 static_cast<int>(cell.y),
+				                 static_cast<int>(cell.digit), reason,
+				                 open_ink, open_paper, covered,
+				                 fully_covered);
 				if (cell.drawn) {
 					cell.drawn    = false;
 					frame_rebuild = true;
