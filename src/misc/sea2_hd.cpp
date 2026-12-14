@@ -58,6 +58,68 @@ std::FILE* sea2_trace_fopen(const char* name, const char* mode)
 // ---------------------------------------------------------------------------
 unsigned long long sea2_hd_frame_index = 0;
 
+// ---------------------------------------------------------------------------
+// 是/否框的像素级矩形（来自 YESNO 检测器）。
+//
+// 这个矩形属于第4层覆盖物：高清素材整块不透明、在整个合成链最后绘制。
+// 它不是一个"游戏窗口"——写追踪把它登记成窗口后，window_restore_pixels 会
+// 每帧把盒区底图写回 4 倍原像素（关框后残留低清框），window_mask 还会否决
+// 盒区内的底图记账。第1层环带判定与第2层窗口恢复都用下面这组接口把它摘出去。
+// ---------------------------------------------------------------------------
+int sea2_yesno_rect_x                    = -1;
+int sea2_yesno_rect_y                    = -1;
+int sea2_yesno_rect_w                    = 0;
+int sea2_yesno_rect_h                    = 0;
+unsigned long long sea2_yesno_rect_frame = 0;
+
+// 检测失败后矩形再保留几帧：第1层先于检测器运行，环带判定读到的是上一帧的
+// 矩形；关框后也要用它把写追踪留下的矩形记录摘掉。
+constexpr int Sea2YesNoRectHoldFrames = 3;
+// 盒外要处理的环带宽度。是/否框会让自身颜色变成"覆盖物色"，框外同色的
+// 底图元素（头像装饰外框、面板横线）会跟着掉回 4 倍原像素。
+constexpr int Sea2YesNoRingMargin = 6;
+
+bool sea2_yesno_rect_known()
+{
+	return sea2_yesno_rect_x >= 0 && sea2_yesno_rect_y >= 0 &&
+	       sea2_yesno_rect_w > 0 && sea2_yesno_rect_h > 0 &&
+	       sea2_hd_frame_index - sea2_yesno_rect_frame <=
+	               static_cast<unsigned long long>(Sea2YesNoRectHoldFrames);
+}
+
+// 这个矩形是不是就是上文记录的是/否框。YESNO 检测器给的是像素级精确矩形，
+// 写追踪抽出的候选会被它校正（YESNOSNAP），所以允许 8px 误差。不校验时效：
+// 关框后正是靠上一次的矩形把残留窗口记录摘掉。
+bool sea2_yesno_rect_close_to(const int x, const int y, const int width,
+                              const int height)
+{
+	if (sea2_yesno_rect_x < 0 || sea2_yesno_rect_y < 0 ||
+	    sea2_yesno_rect_w <= 0 || sea2_yesno_rect_h <= 0) {
+		return false;
+	}
+	return std::abs(x - sea2_yesno_rect_x) <= 8 &&
+	       std::abs(y - sea2_yesno_rect_y) <= 8 &&
+	       std::abs(width - sea2_yesno_rect_w) <= 8 &&
+	       std::abs(height - sea2_yesno_rect_h) <= 8;
+}
+
+// 盒矩形外扩 Sea2YesNoRingMargin 的那一圈（不含盒内）。盒内由高清素材整块
+// 盖住，只有盒外这一圈才是"框外底图"。
+bool sea2_yesno_ring_pixel(const int x, const int y)
+{
+	if (!sea2_yesno_rect_known()) {
+		return false;
+	}
+	if (x < sea2_yesno_rect_x - Sea2YesNoRingMargin ||
+	    x >= sea2_yesno_rect_x + sea2_yesno_rect_w + Sea2YesNoRingMargin ||
+	    y < sea2_yesno_rect_y - Sea2YesNoRingMargin ||
+	    y >= sea2_yesno_rect_y + sea2_yesno_rect_h + Sea2YesNoRingMargin) {
+		return false;
+	}
+	return x < sea2_yesno_rect_x || x >= sea2_yesno_rect_x + sea2_yesno_rect_w ||
+	       y < sea2_yesno_rect_y || y >= sea2_yesno_rect_y + sea2_yesno_rect_h;
+}
+
 void sea2_trace_event(const char* fmt, ...)
 {
 	static int enabled     = -1;
@@ -105,6 +167,35 @@ void sea2_trace_event(const char* fmt, ...)
 	va_end(args);
 	std::fputc('\n', file);
 	std::fflush(file);
+}
+
+// ---------------------------------------------------------------------------
+// 临时取证探针（查是/否框外"低清环圈"，定位后删除）
+// layer1 的跳过点定义在 yesno_x 之前，取不到检测状态；由
+// draw_yesno_picture() 每帧把矩形同步过来。探针只覆盖框外 6px 环带。
+// ---------------------------------------------------------------------------
+int sea2_probe_box_x = -1;
+int sea2_probe_box_y = -1;
+int sea2_probe_box_w = 0;
+int sea2_probe_box_h = 0;
+
+bool sea2_probe_in_band(int x, int y)
+{
+	constexpr int margin = 6;
+	if (sea2_probe_box_x < 0 || sea2_probe_box_y < 0) {
+		return false;
+	}
+	if (x < sea2_probe_box_x - margin ||
+	    x >= sea2_probe_box_x + sea2_probe_box_w + margin ||
+	    y < sea2_probe_box_y - margin ||
+	    y >= sea2_probe_box_y + sea2_probe_box_h + margin) {
+		return false;
+	}
+	// 框内由粘贴路径整块盖住，跳过判定在那里没有意义。
+	return x < sea2_probe_box_x ||
+	       x >= sea2_probe_box_x + sea2_probe_box_w ||
+	       y < sea2_probe_box_y ||
+	       y >= sea2_probe_box_y + sea2_probe_box_h;
 }
 
 // ============================================================================
@@ -442,6 +533,23 @@ struct TextCell {
 	// Frames in a row in which the cell could not be read although the pointer
 	// was nowhere near it. Reaching the limit drops the record for good.
 	uint8_t misses       = 0;
+	// 本帧被指针完全盖住、没有任何像素可核对，但此前已在当前画面认出过。
+	// 绘制阶段若发现同行的邻居这一帧仍被认出，就照记下的字形与颜色整格
+	// 画高清；否则宁可不画，也不把旧画面的字带到新画面上。
+	bool pointer_hidden = false;
+	// 这一格被字库 blit 写下时的 blit_order。遮挡判定只把比它更晚画出的
+	// 登记矩形/窗口当成遮挡物，更早画出的东西压不住它。
+	uint32_t order = 0;
+	// 本帧部分遮挡识别里弃权像素是否来自登记过的遮挡矩形。绘制端靠它把
+	// 这些矩形内的源像素整块贴回，遮挡物永远压在最上层。
+	bool rect_covered = false;
+	// 临时取证字段（查完"标点先于文字显示"后与对应日志一起删除）：
+	// 本帧识别通道 / 失败码，与上一帧的对应值，用来在资料框带内逐格
+	// 记录状态变化。通道：0=失败 1=精确 2=网点 3=指针 4=部分遮挡。
+	int trace_path      = 0;
+	int trace_fail      = 0;
+	int trace_prev_path = -1;
+	int trace_prev_fail = 0;
 };
 
 // Plain text holds three distinct colours: the ink plus up to two shades of a
@@ -1406,6 +1514,15 @@ int profile_paper_bottom      = ProfileDialogBottom;
 bool profile_paper_rect_valid = false;
 uint32_t profile_paper_frame  = 0;
 
+// 上一帧的纸面矩形与它最后一次变动的帧号。开合动画一帧画 / 擦一条横带，
+// 矩形逐帧变动；框体稳定开着时矩形纹丝不动。部分遮挡识别靠它区分"动画中"
+// 与"稳定开着"：动画中框内不放行部分遮挡，稳定时维持原有行为。
+int    profile_paper_prev_left   = -1;
+int    profile_paper_prev_top    = -1;
+int    profile_paper_prev_right  = -1;
+int    profile_paper_prev_bottom = -1;
+uint32_t profile_paper_moved_frame = 0;
+
 
 // 本帧纸面的逐格掩码（屏幕坐标，1 = 这一格确实被纸带盖住）。否决底图记账
 // 只用它，不用包围盒：开合动画是一帧画 / 擦一条横带，包围盒会把"底图已经
@@ -1442,6 +1559,35 @@ bool profile_dialog_open()
 {
 	return profile_dialog_paint_frame != 0 &&
 	       composite_count - profile_dialog_paint_frame <= 12;
+}
+
+// 纸面是否正处在开合带状动画中：矩形最近还在变动，或立绘刚画完。
+bool profile_paper_animating()
+{
+	return profile_paper_rect_valid &&
+	       (composite_count - profile_paper_moved_frame <= 3 ||
+	        profile_dialog_open());
+}
+
+// 临时取证（查完"标点先于文字显示"后删除）：文字格（角色坐标，y 需加
+// ContentYOffset 换算成屏幕坐标）是否落在资料框矩形一带。
+bool sea2_in_profile_band(const uint16_t x, const uint16_t y)
+{
+	const int sy = static_cast<int>(y) + ContentYOffset;
+	return x >= ProfileDialogLeft - 12 && x < ProfileDialogRight + 16 &&
+	       sy >= ProfileDialogTop - 12 && sy < ProfileDialogBottom + 12;
+}
+
+// 临时取证（查完"标点先于文字显示"后删除）：记录号换字形，越界返回 0。
+uint32_t sea2_trace_record_char(const uint16_t record)
+{
+	if (record < sea2_glyph_map::FirstRecord ||
+	    record >= sea2_glyph_map::FirstRecord +
+	                   static_cast<uint16_t>(sea2_glyph_map::RecordCount)) {
+		return 0;
+	}
+	return sea2_glyph_map::kEntries[record - sea2_glyph_map::FirstRecord]
+	        .traditional;
 }
 
 bool inside_profile_dialog(const int sx, const int sy)
@@ -3382,10 +3528,16 @@ void register_text_cell(const uint16_t x, const uint16_t y,
 	}
 	for (auto& cell : text_cells) {
 		if (cell.x == x && cell.y == y) {
+			cell.order = blit_order;
 			if (record != 0) {
 				cell.known  = true;
 				cell.record = record;
 				cell.mask   = mask;
+			}
+			if (sea2_in_profile_band(x, y)) {
+				sea2_trace_event("BANDREG upd x=%d y=%d rec=%u ch=%04x order=%u",
+				                 x, y, static_cast<unsigned>(record),
+				                 sea2_trace_record_char(record), blit_order);
 			}
 			return;
 		}
@@ -3396,6 +3548,7 @@ void register_text_cell(const uint16_t x, const uint16_t y,
 	TextCell cell = {};
 	cell.x        = x;
 	cell.y        = y;
+	cell.order    = blit_order;
 	if (record != 0) {
 		cell.known  = true;
 		cell.record = record;
@@ -3404,6 +3557,11 @@ void register_text_cell(const uint16_t x, const uint16_t y,
 	text_cells.push_back(cell);
 	++glyph_match_total;
 	frame_dirty = true;
+	if (sea2_in_profile_band(x, y)) {
+		sea2_trace_event("BANDREG new x=%d y=%d rec=%u ch=%04x order=%u",
+		                 x, y, static_cast<unsigned>(record),
+		                 sea2_trace_record_char(record), blit_order);
+	}
 }
 
 void register_ascii_cell(const uint16_t x, const uint16_t y, const uint8_t digit)
@@ -3564,28 +3722,72 @@ bool identify_text_cell(const uint32_t* source, const int source_width,
 	return true;
 }
 
+// 是/否选择框的像素同样盖在文字上面；框的状态定义在文件后半段。
+bool sea2_yesno_box_covers(int x, int y);
+
+// 这一像素是否被一扇"比 order 更晚画出来"的登记遮挡物盖住：签名仍然有效的
+// cover_rect，或窗口管线登记、order 更晚的窗口。被盖住的像素弃权——既不能
+// 证明这一格还在，也不能证明它没了。
+bool sea2_pixel_under_newer_cover(const int x_fb, const int y_fb,
+                                  const uint32_t order)
+{
+	// 是/否选择框每帧都重画在文字上面，框里的像素对文字识别一律弃权；
+	// 框比文字格晚出现，无须比 order。
+	if (sea2_yesno_box_covers(x_fb, y_fb)) {
+		return true;
+	}
+	for (size_t i = 0; i < cover_rect_count; ++i) {
+		const auto& rect = cover_rects[i];
+		if (!rect.signature_valid || rect.order <= order) {
+			continue;
+		}
+		if (x_fb >= rect.x && x_fb < rect.x + rect.width &&
+		    y_fb >= rect.y && y_fb < rect.y + rect.height) {
+			return true;
+		}
+	}
+	return sea2_hd_window_covers(x_fb, y_fb, order);
+}
+
 // 对话框、窗口这类不透明面板会压住文字的一部分。面板的边框是雕刻花纹，本身
-// 就含笔画色的像素，所以任何“按颜色统计”的判据都会被它污染。文字是逐行画出来
-// 的，遮挡也是成块成带的，因此这里逐行判定：一行里每个像素都必须是“字形内 =
-// 笔画色、字形外 = 底纸色”，这样的行算干净行。干净行足够多就确认这一格是这个
-// 字，并把干净行的掩码交给绘制方——只画这些行，面板覆盖的区域一个像素都不碰。
+// 就含笔画色的像素，所以任何“按颜色统计”的判据都会被它污染。旧判据要求
+// 整行干净，遮挡物恰好横压行中间列时（是/否选择框就是这种形态）一行都不
+// 干净，整格掉回低清繁体。改为矩形弃权：比这一格更晚画出的登记遮挡矩形内
+// 的像素弃权，其余可见像素必须与记下的字形逐像素吻合（字形内是笔画色、
+// 字形外是底纸色，一个反例都不许有），才确认这一格是这个字。绘制端仍整格
+// 画高清，被压的像素随后原样贴回，遮挡物永远压在最上层。
 bool identify_text_cell_partly_covered(const uint32_t* source,
                                        const int source_width, const uint16_t x,
                                        const uint16_t y, const GlyphMask& mask,
                                        uint32_t& background, uint32_t& ink,
                                        uint16_t* out_rows = nullptr,
                                        int* fail_reason = nullptr,
-                                       int* fail_colors = nullptr)
+                                       int* fail_colors = nullptr,
+                                       const uint32_t order = 0,
+                                       int* out_rect_abstain = nullptr)
 {
 	constexpr int CellPixels        = TextGlyphWidth * TextGlyphHeight;
 	constexpr int MaxCellColors     = 8;
 	constexpr int MaxForeignPercent = 80;
-	// 文字是逐行画出来的，遮挡它的面板（对话框边框、按钮）也是成块成带的。
-	// 因此不按颜色统计去判：面板的花纹本身就可能包含笔画色，怎么统计都会被
-	// 污染。改为逐行比对——只要还有若干整行和字形逐像素完全吻合，就足以确认
-	// 这一格确实是这个字；被盖住的行不会被绘制，面板保持原样。
-	constexpr int MinCleanRows = 3;
 	constexpr int MinVisibleStrokes = 6;
+
+	// 比这一格更晚画出的登记遮挡矩形内的像素：弃权。
+	uint8_t rect_abstain[CellPixels] = {};
+	int rect_abstained                = 0;
+	for (int row = 0; row < TextGlyphHeight; ++row) {
+		for (int col = 0; col < TextGlyphWidth; ++col) {
+			const int i = row * TextGlyphWidth + col;
+			if (sea2_pixel_under_newer_cover(static_cast<int>(x) + col,
+			                                 static_cast<int>(y) + ContentYOffset + row,
+			                                 order)) {
+				rect_abstain[i] = 1;
+				++rect_abstained;
+			}
+		}
+	}
+	if (out_rect_abstain) {
+		*out_rect_abstain = rect_abstained;
+	}
 
 	if (fail_reason) {
 		*fail_reason = 0;
@@ -3631,8 +3833,10 @@ bool identify_text_cell_partly_covered(const uint32_t* source,
 			color_of[position] = static_cast<uint8_t>(i);
 		}
 	}
-	// 两种颜色说明根本没有东西压在上面，那是普通识别的活。
-	if (used < 3) {
+	// 两种颜色且没有任何矩形弃权，说明根本没有东西压在上面，那是普通识别
+	// 的活。有矩形弃权时遮挡物的纸色可能恰好与文字底纸色相同，这一格仍靠
+	// 可见像素确认。
+	if (used < 3 && rect_abstained == 0) {
 		set_fail(11);
 		if (fail_colors) {
 			*fail_colors = used;
@@ -3654,10 +3858,9 @@ bool identify_text_cell_partly_covered(const uint32_t* source,
 		return false;
 	}
 
-	int best_score    = -1;
+	int best_score = -1;
 	uint32_t best_ink = 0;
 	uint32_t best_bg  = 0;
-	uint16_t best_rows = 0;
 	for (int cand = 0; cand < used; ++cand) {
 		if (counts[cand] < MinGlyphInkPixels || counts[cand] > MaxGlyphInkPixels) {
 			continue;
@@ -3673,72 +3876,67 @@ bool identify_text_cell_partly_covered(const uint32_t* source,
 			continue;
 		}
 		const auto bg_color = colors[bg_i];
-		int clean_rows    = 0;
-		int ink_on_mask   = 0;
-		int foreign       = 0;
-		uint16_t clean_mask = 0;
-		for (int row = 0; row < TextGlyphHeight; ++row) {
-			bool row_clean = true;
-			for (int col = 0; col < TextGlyphWidth; ++col) {
-				const int i        = row * TextGlyphWidth + col;
-				const auto color   = colors[color_of[i]];
-				const bool in_mask = (mask[i >> 3] & (0x80u >> (i & 7))) != 0;
-				if (color == colors[cand]) {
-					if (in_mask) {
-						++ink_on_mask;
-					} else {
-						row_clean = false;
-					}
-				} else if (color == bg_color) {
-					if (in_mask) {
-						row_clean = false;
-					}
-				} else {
-					// 面板、指针或别的什么压在上面。
-					++foreign;
-					row_clean = false;
-				}
+		int vis_ink  = 0;
+		int mismatch = 0;
+		int foreign  = 0;
+		for (int i = 0; i < CellPixels; ++i) {
+			if (rect_abstain[i]) {
+				continue;
 			}
-			if (row_clean) {
-				++clean_rows;
-				clean_mask |= static_cast<uint16_t>(1u << row);
+			const auto color   = colors[color_of[i]];
+			const bool in_mask = (mask[i >> 3] & (0x80u >> (i & 7))) != 0;
+			if (color == colors[cand]) {
+				if (in_mask) {
+					++vis_ink;
+				} else {
+					++mismatch;
+				}
+			} else if (color == bg_color) {
+				if (in_mask) {
+					++mismatch;
+				}
+			} else {
+				// 没登记成矩形的遮挡物（面板、指针）压在上面：同样弃权。
+				++foreign;
 			}
 		}
+		const int abstain = rect_abstained + foreign;
 		// 一点都没被压住，说明这格本来就不是这套颜色，别抢普通识别的工作。
-		if (foreign == 0) {
+		if (abstain == 0) {
 			set_fail(13);
 			if (fail_colors) {
 				*fail_colors = used;
 			}
 			continue;
 		}
-		if (clean_rows < MinCleanRows) {
-			set_fail(14);
+		// 可见像素里有一个反例（笔画位露底纸、空白位露笔画色）就说明这一格
+		// 已经不是记下的这个字形了，弃权救不了它。
+		if (mismatch != 0) {
+			set_fail(17);
 			if (fail_colors) {
 				*fail_colors = used;
 			}
 			continue;
 		}
-		if (ink_on_mask < MinVisibleStrokes) {
+		if (vis_ink < MinVisibleStrokes) {
 			set_fail(15);
 			if (fail_colors) {
 				*fail_colors = used;
 			}
 			continue;
 		}
-		if (foreign * 100 > CellPixels * MaxForeignPercent) {
+		if (abstain * 100 > CellPixels * MaxForeignPercent) {
 			set_fail(16);
 			if (fail_colors) {
 				*fail_colors = used;
 			}
 			continue;
 		}
-		const int score = clean_rows * 100 + ink_on_mask;
+		const int score = vis_ink * 100 - abstain;
 		if (score > best_score) {
 			best_score = score;
 			best_ink   = colors[cand];
 			best_bg    = bg_color;
-			best_rows  = clean_mask;
 		}
 	}
 	if (best_score < 0) {
@@ -3747,7 +3945,8 @@ bool identify_text_cell_partly_covered(const uint32_t* source,
 	ink        = best_ink;
 	background = best_bg;
 	if (out_rows) {
-		*out_rows = best_rows;
+		// 被压住的格子照旧整格画高清，绘制端再逐像素贴回遮挡物，行掩码留空。
+		*out_rows = 0;
 	}
 	return true;
 }
@@ -4133,6 +4332,44 @@ void restore_pointer_pixels(const uint32_t* source, const int source_width,
 			if (color == (ink_here ? ink : background)) {
 				continue;
 			}
+			for (int dy = 0; dy < HdScale; ++dy) {
+				auto* dst = dst_line +
+				            static_cast<size_t>(dy) * destination_stride +
+				            col * HdScale;
+				for (int dx = 0; dx < HdScale; ++dx) {
+					dst[dx] = color;
+				}
+			}
+		}
+	}
+}
+
+// 登记遮挡矩形内的像素：高清瓦片已经在那儿画过字（或贴回的像素恰好是笔画
+// 色/底纸色而逃过了逐像素还原），这里把源像素整块贴回，遮挡物压在最上层。
+// 与 sea2_pixel_under_newer_cover 同一套判定：签名有效、order 更晚的
+// cover_rect，或 order 更晚的窗口。
+void restore_covered_pixels(const uint32_t* source, const int source_width,
+                            uint32_t* destination,
+                            const int destination_stride, const uint16_t x,
+                            const uint16_t y, const uint32_t order)
+{
+	const auto* cell = source +
+	                   static_cast<size_t>(y + ContentYOffset) * source_width + x;
+	for (int row = 0; row < TextGlyphHeight; ++row) {
+		const auto* line = cell + static_cast<size_t>(row) * source_width;
+		auto* dst_line   = destination +
+		                 static_cast<size_t>((y + ContentYOffset) * HdScale +
+		                                     row * HdScale) *
+		                     destination_stride +
+		                 static_cast<size_t>(x) * HdScale;
+		for (int col = 0; col < TextGlyphWidth; ++col) {
+			const int x_fb = static_cast<int>(x) + col;
+			const int y_fb =
+			        static_cast<int>(y) + ContentYOffset + row;
+			if (!sea2_pixel_under_newer_cover(x_fb, y_fb, order)) {
+				continue;
+			}
+			const auto color = line[col];
 			for (int dy = 0; dy < HdScale; ++dy) {
 				auto* dst = dst_line +
 				            static_cast<size_t>(dy) * destination_stride +
@@ -5249,6 +5486,42 @@ constexpr int WindowMinHeightPx  = 48;
 // 够大的才算窗口。头像框、标签、局部重绘这类小块一旦登记就会 mask 住一片
 // 底图，面板关闭后要好几百毫秒才撤销，看起来就是残留了一块低清。
 constexpr int WindowMinAreaPx    = 160 * 80;
+// 事件提问框（实测约 192x48）与是/否确认框（约 144x56）都远小于
+// WindowMinAreaPx，旧尺寸门会让它们重试几次后静默丢弃，从未登记成窗口，
+// 压在它们下面的文字格因此弃权不到、整格掉回原版低清。豁免只认白名单里
+// 实测过的精确尺寸，逐一全等匹配；发现新的真小窗口就往表里加一行。
+// 不用宽高范围：范围判据会把资料框动画区里的伪窗口也放进来（实测 344,240
+// 144x48：登记当帧 mism=0、次帧起边框签名 mism=20/32 永不归零——真窗口
+// 打开期间恒为 0，它却贴着丢弃线下沿长期永生）。
+// 是/否框曾有过 144x54 的捕获变体（写追踪按 8 像素格子切矩形、动画期分批
+// 写入，候选比真框右移 2px 且丢顶部两行）；现在登记前由 YESNO 检测器的
+// 精确矩形校正（见 window_finalize_candidate 里的 YESNOSNAP），表里不再需要。
+// 另有旧实测"真提问框宽 136..192"：本轮日志只见过 192x48；若更窄的提问框
+// 出现，会因不在表里而登记不了（表现为框内文字掉回低清），届时照实测加表。
+constexpr std::pair<int, int> WindowSmallPanelSizes[] = {
+	{192, 48},  // 事件提问框
+	{144, 56},  // 是/否确认框
+};
+// 小面板有时没有可见边框（纯色纸面的提问框），ring 证据永远过不了线；
+// 纸色占绝对多数时直接放行。
+constexpr int WindowSmallPanelPaperMinPercent = 55;
+// 小面板（事件提问框 / 是/否确认框）的内容是静态的，开着时边框签名恒等于
+// 登记值（实测失配恒为 0），因此存活核验可以比普通窗口严得多。底图上的
+// 米黄很容易和纸色相近，只靠"纸色还在"证明不了窗口还在：关框后记录若永生，
+// window_restore_pixels 会每帧把该矩形写回 4 倍原像素（残留低清矩形）。
+constexpr int WindowSmallPanelBorderMismatchPercent = 40;
+// 小面板被压住（能核对的边框采样点太少）时允许保留的上限帧数。超过说明
+// 它早就关掉了，只是"露出太少"这条规则在给它续命。
+constexpr int WindowSmallPanelHiddenFrames = 180;
+
+bool window_small_panel_size(const int width, const int height)
+{
+	return std::any_of(std::begin(WindowSmallPanelSizes),
+	                   std::end(WindowSmallPanelSizes),
+	                   [width, height](const std::pair<int, int>& size) {
+		                   return width == size.first && height == size.second;
+	                   });
+}
 constexpr int WindowFillRunBytes = 6;    // 一行至少 48 像素才算填充行
 // 边框行（圆角、内嵌双线、投影）的填充宽度往往比中间的纯填充行窄或宽几个
 // 像素。若要求每行字节范围完全相同，这些行会被丢掉，窗口就缺一条上边或
@@ -9852,6 +10125,14 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		if (frame_base_known && window.batch < frame_base_batch) {
 			continue;
 		}
+		// 是/否框不是游戏窗口，而是第4层覆盖物（高清素材整块不透明、最后绘制）。
+		// 把它排除出窗口掩码有两个作用：盒区内的底图仍可登记 frame_map_keep，
+		// 第2层恢复时就有"保留高清"的依据；同时它的 +3px 外扩不再否决盒边一圈
+		// 的底图记账（那一圈正是开框时掉高清的位置）。
+		if (sea2_yesno_rect_close_to(window.x, window.y, window.width,
+		                             window.height)) {
+			continue;
+		}
 		mask_rect(window_mask, window.x - art.x, window.y - art.y,
 		          window.x - art.x + window.width,
 		          window.y - art.y + window.height);
@@ -10119,13 +10400,15 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	// 换高清。真正的对话框纸色与底图相差一个色阶，不会命中这一条。
 	const auto belongs = [&](const uint8_t cls_id, const uint32_t color,
 	                         const int run, const uint32_t reference) {
-		if (cls_id >= class_count || !class_trusted[cls_id]) {
-			return false;
-		}
 		// 帧缓冲像素与参考图逐像素相同：这里就是底图本身，直接算作属于底图。
-		// 稳态画面绝大多数格子都走这一条，省掉下面的颜色类遍历。
+		// 这一条不依赖颜色类统计，必须放在信任检查之前——某个颜色类被覆盖物
+		// 压住而暂时不可信时，逐像素都没变的底图格仍然要换高清，否则会留下
+		// 一块永远补不回来的低清。稳态画面绝大多数格子也走这一条。
 		if (color == reference) {
 			return true;
+		}
+		if (cls_id >= class_count || !class_trusted[cls_id]) {
+			return false;
 		}
 		if (run >= FrameOverlayRunLength) {
 			for (auto slot = 0; slot < screen_color_count; ++slot) {
@@ -10559,6 +10842,18 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		        profile_paper_frame != 0 &&
 		        composite_count - profile_paper_frame <= 6;
 	}
+	if (profile_paper_rect_valid) {
+		if (profile_paper_left != profile_paper_prev_left ||
+		    profile_paper_top != profile_paper_prev_top ||
+		    profile_paper_right != profile_paper_prev_right ||
+		    profile_paper_bottom != profile_paper_prev_bottom) {
+			profile_paper_prev_left    = profile_paper_left;
+			profile_paper_prev_top     = profile_paper_top;
+			profile_paper_prev_right   = profile_paper_right;
+			profile_paper_prev_bottom  = profile_paper_bottom;
+			profile_paper_moved_frame  = composite_count;
+		}
+	}
 
 	constexpr int PortraitFrameSlack = 2;
 	std::array<const DrawCommand*, ScenePortraitBoxes.size()> portrait_frames = {};
@@ -10662,6 +10957,30 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		const auto* srow = row_at(y);
 		const auto* lrow = art.low.data() + static_cast<size_t>(y) * width;
 		const auto* cls  = art.classes.data() + static_cast<size_t>(y) * width;
+		// 关系位判定用：底图换调色板、整体偏色时"是否等于右邻 / 下邻"的模式
+		// 不变，而覆盖物会带来新结构。是/否框外环带用它替代颜色统计判归属。
+		const auto* srow_below = (y + 1 < height) ? row_at(y + 1) : nullptr;
+		const auto* lrow_below =
+		        (y + 1 < height)
+		                ? art.low.data() + static_cast<size_t>(y + 1) * width
+		                : nullptr;
+		const auto base_relation_matches = [&](const int lx) {
+			const auto here     = srow[lx] & 0x00ffffffu;
+			const auto ref_here = lrow[lx] & 0x00ffffffu;
+			bool here_right     = true;
+			bool ref_right      = true;
+			bool here_down      = true;
+			bool ref_down       = true;
+			if (lx + 1 < width) {
+				here_right = here == (srow[lx + 1] & 0x00ffffffu);
+				ref_right  = ref_here == (lrow[lx + 1] & 0x00ffffffu);
+			}
+			if (srow_below != nullptr && lrow_below != nullptr) {
+				here_down = here == (srow_below[lx] & 0x00ffffffu);
+				ref_down  = ref_here == (lrow_below[lx] & 0x00ffffffu);
+			}
+			return here_right == ref_right && here_down == ref_down;
+		};
 		// 本行同色连续长度：覆盖物纸色是成片的大块，底图里的同色散点只有
 		// 一两个像素宽，靠它区分"这片纸"和"地图上的白点"。
 		std::array<uint16_t, VgaWidth> run_row = {};
@@ -10690,6 +11009,18 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			const int sx = art.x + x;
 			const int sy = art.y + y;
 			if (crow[x] < HdScale * HdScale / 2) {
+				// 临时探针：是/否框外环带里的透明格；每帧限流 128 条防日志爆量。
+				static unsigned long long crow_frame = 0;
+				static int crow_budget               = 0;
+				if (sea2_hd_frame_index != crow_frame) {
+					crow_frame  = sea2_hd_frame_index;
+					crow_budget = 128;
+				}
+				if (crow_budget > 0 && sea2_probe_in_band(sx, sy)) {
+					--crow_budget;
+					sea2_trace_event("RINGCROW sx=%d sy=%d color=%06X", sx, sy,
+					                 srow[x] & 0x00ffffffu);
+				}
 				continue;  // 素材本身透明的格子
 			}
 			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
@@ -10742,11 +11073,45 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					// 第1层照画高清，覆盖交给第2层。判据与色调无关，换调色板、
 					// 淡入、整体偏色都不会误判。
 					if (!in_window && !map_belongs) {
+						const auto color = srow[x] & 0x00ffffffu;
+						// 是/否框外环带：框自身的颜色同时落进很多参考颜色类，会被
+						// 判成"覆盖物色"，框外同色的底图元素于是跟着被判掉，表现
+						// 就是开框时周边一圈掉高清。这一圈是已知第4层覆盖物的邻域，
+						// 改用与调色板无关的关系位判定：本帧像素与参考图在"是否等于
+						// 右邻 / 下邻"上一致，就说明它仍是底图，照常换高清。
+						const bool ring_base =
+						        sea2_yesno_ring_pixel(sx, sy) &&
+						        base_relation_matches(x);
+						if (ring_base && sx >= 0 && sx < VgaWidth && sy >= 0 &&
+						    sy < VgaHeight) {
+							// 判定成底图就要登记给第2层：窗口 / 累积写入的包围盒
+							// 恢复范围覆盖这一圈，少了这一位高清会被写回 4 倍。
+							frame_map_keep[static_cast<size_t>(sy) * VgaWidth +
+							               sx] = 1;
+						}
 						// 头像装饰外框是底图的一部分：点击时被高亮色重画会导致
 						// 颜色一时对不上，这里仍按底图换高清，避免整圈短暂掉低清。
-						const auto color = srow[x] & 0x00ffffffu;
-						if (!(in_portrait_frame_ring(sx, sy) &&
+						if (!ring_base &&
+						    !(in_portrait_frame_ring(sx, sy) &&
 						      !is_overlay_color(color))) {
+							// 临时探针：是/否框外环带里被跳过的像素（颜色/参考色/
+							// 游程/颜色类）；每帧限流 128 条防日志爆量。
+							static unsigned long long skip_frame = 0;
+							static int skip_budget               = 0;
+							if (sea2_hd_frame_index != skip_frame) {
+								skip_frame  = sea2_hd_frame_index;
+								skip_budget = 128;
+							}
+							if (skip_budget > 0 && sea2_probe_in_band(sx, sy)) {
+								--skip_budget;
+								sea2_trace_event(
+								    "RINGSKIP sx=%d sy=%d color=%06X ref=%06X "
+								    "run=%u cls=%u ovl=%d",
+								    sx, sy, color, lrow[x] & 0x00ffffffu,
+								    static_cast<unsigned>(run_row[x]),
+								    static_cast<unsigned>(cls[x]),
+								    static_cast<int>(is_overlay_color(color)));
+							}
 							continue;
 						}
 					}
@@ -11628,10 +11993,27 @@ void reset_yesno_art()
 	yesno_state       = -1;
 	yesno_x           = -1;
 	yesno_y           = -1;
+	sea2_yesno_rect_x     = -1;
+	sea2_yesno_rect_y     = -1;
+	sea2_yesno_rect_w     = 0;
+	sea2_yesno_rect_h     = 0;
+	sea2_yesno_rect_frame = 0;
 	for (int state = 0; state < YesNoStateCount; ++state) {
 		yesno_pink_x[state] = -1;
 		yesno_pink_y[state] = -1;
 	}
+}
+
+// 这一像素是否落在当前命中的是/否选择框里。框由 YESNO 管线每帧重画在
+// 文字上面；识别端靠它把框里的像素弃权掉。
+bool sea2_yesno_box_covers(const int x, const int y)
+{
+	if (yesno_x < 0 || yesno_y < 0 || yesno_arts[0].width <= 0) {
+		return false;
+	}
+	return x >= yesno_x && x < yesno_x + static_cast<int>(yesno_arts[0].width) &&
+	       y >= yesno_y &&
+	       y < yesno_y + static_cast<int>(yesno_arts[0].height);
 }
 
 void preload_yesno_art()
@@ -11704,6 +12086,19 @@ void preload_yesno_art()
 	}
 }
 
+// 粉色系判定：绿通道最小（橙 / 棕系是蓝通道最小），且与参考粉的距离在容差
+// 内。精确相等扛不住淡入淡出的调色板压暗，闸门和格子密度共用这条宽松判据。
+bool yesno_pinkish(const uint32_t px)
+{
+	const int r  = static_cast<int>((px >> 16) & 0xff);
+	const int g  = static_cast<int>((px >> 8) & 0xff);
+	const int b  = static_cast<int>(px & 0xff);
+	const int dr = r - 0xd2;
+	const int dg = g - 0x61;
+	const int db = b - 0xa2;
+	return r > g && g < b && dr * dr + dg * dg + db * db <= 130 * 130;
+}
+
 // 用粉色当闸门，确认画面上确实有选择框才值得做整屏搜索。
 bool yesno_pink_present(const uint32_t* source, const int source_width,
                         const int source_height)
@@ -11712,7 +12107,7 @@ bool yesno_pink_present(const uint32_t* source, const int source_width,
 	for (int y = 0; y < source_height; ++y) {
 		const auto* row = source + static_cast<size_t>(y) * source_width;
 		for (int x = 0; x < source_width; ++x) {
-			if ((row[x] & 0x00ffffffu) == YesNoPink) {
+			if (yesno_pinkish(row[x] & 0x00ffffffu)) {
 				if (++count >= YesNoPinkMin) {
 					return true;
 				}
@@ -11736,7 +12131,7 @@ int yesno_match_by_pink(const uint32_t* source, const int source_width,
 		const auto* srow = source + static_cast<size_t>(y) * source_width;
 		auto* crow       = cells[y / CellSize];
 		for (int x = 0; x < source_width; ++x) {
-			if ((srow[x] & 0x00ffffffu) == YesNoPink) {
+			if (yesno_pinkish(srow[x] & 0x00ffffffu)) {
 				const int count = ++crow[x / CellSize];
 				if (count > best) {
 					best = count;
@@ -11745,6 +12140,10 @@ int yesno_match_by_pink(const uint32_t* source, const int source_width,
 		}
 	}
 	if (best < 24) {
+		// 临时取证（查"是/否框弃权不生效"后删除）：粉色密度不够。
+		if (best > 0 && yesno_search_tick % YesNoLogInterval == 0) {
+			sea2_trace_event("YESNOCELLS best=%d need=24", best);
+		}
 		return -1;
 	}
 	const int cutoff = std::max(8, best * 3 / 5);
@@ -11808,10 +12207,21 @@ int yesno_match_by_pink(const uint32_t* source, const int source_width,
 		}
 	}
 	if (best_state < 0 || best_hits < YesNoAnchorMin) {
+		// 临时取证（查"是/否框弃权不生效"后删除）：锚点不够。
+		if (yesno_search_tick % YesNoLogInterval == 0) {
+			sea2_trace_event("YESNOANCHOR hits=%d state=%d coarse=%d,%d",
+			                 best_hits, best_state, coarse_x, coarse_y);
+		}
 		return -1;
 	}
-	if (graph_match_percent(yesno_arts[best_state], source, source_width,
-	                        best_x, best_y) < YesNoMatchPercent) {
+	const int fn_percent = graph_match_percent(yesno_arts[best_state], source,
+	                                           source_width, best_x, best_y);
+	if (fn_percent < YesNoMatchPercent) {
+		// 临时取证（查"是/否框弃权不生效"后删除）：整图一致率不够。
+		if (yesno_search_tick % YesNoLogInterval == 0) {
+			sea2_trace_event("YESNOPERCENT x=%d y=%d state=%d pct=%d",
+			                 best_x, best_y, best_state, fn_percent);
+		}
 		return -1;
 	}
 	yesno_x     = best_x;
@@ -11828,6 +12238,17 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 		return;
 	}
 	preload_yesno_art();
+	// 临时探针：同步是/否矩形。layer1 先于本函数运行，读到的是上一帧的
+	// 检测结果；框位置跨帧稳定，滞后一帧不影响取证。
+	if (yesno_x >= 0 && yesno_y >= 0 &&
+	    yesno_arts[0].width > 0 && yesno_arts[0].height > 0) {
+		sea2_probe_box_x = yesno_x;
+		sea2_probe_box_y = yesno_y;
+		sea2_probe_box_w = yesno_arts[0].width;
+		sea2_probe_box_h = yesno_arts[0].height;
+	} else {
+		sea2_probe_box_x = sea2_probe_box_y = -1;
+	}
 	if (yesno_arts[0].width <= 0 || yesno_arts[0].height <= 0) {
 		return;
 	}
@@ -11909,6 +12330,26 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 		           yesno_search_tick % YesNoLogInterval == 0) {
 		}
 	}
+	// 临时取证（查"是/否框弃权不生效"后删除）：加载/命中状态变化时各打一条。
+	static int fn_last_art_w   = -1;
+	static int fn_last_x       = -2;
+	static int fn_last_y       = -2;
+	static int fn_last_state   = -2;
+	static int fn_last_matched = -2;
+	const int fn_art_w = yesno_arts[0].width;
+	if (fn_art_w != fn_last_art_w || yesno_x != fn_last_x ||
+	    yesno_y != fn_last_y || yesno_state != fn_last_state ||
+	    matched != fn_last_matched) {
+		sea2_trace_event(
+		    "YESNO art=%d x=%d y=%d state=%d matched=%d tick=%d pinkxy=%d,%d",
+		    fn_art_w, yesno_x, yesno_y, yesno_state, matched,
+		    yesno_search_tick, yesno_pink_x[0], yesno_pink_y[0]);
+		fn_last_art_w   = fn_art_w;
+		fn_last_x       = yesno_x;
+		fn_last_y       = yesno_y;
+		fn_last_state   = yesno_state;
+		fn_last_matched = matched;
+	}
 	if (matched < 0) {
 		return;
 	}
@@ -11916,6 +12357,13 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 	auto& art = yesno_arts[matched];
 	art.x     = yesno_x;
 	art.y     = yesno_y;
+
+	// 本帧确认命中：把像素级矩形交给第1层环带判定与第2层窗口恢复使用。
+	sea2_yesno_rect_x     = yesno_x;
+	sea2_yesno_rect_y     = yesno_y;
+	sea2_yesno_rect_w     = width;
+	sea2_yesno_rect_h     = height;
+	sea2_yesno_rect_frame = sea2_hd_frame_index;
 
 	// 这一层要盖住下面所有内容：先撤掉低层在这个矩形里登记的箭头像素，
 	// 再由本层按“和参考图不同”重新登记箭头本体，最后统一由指针层贴回。
@@ -13233,12 +13681,40 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
                                        const int source_width,
                                        const int source_height)
 {
-	const int x = candidate.x0;
-	const int y = candidate.y0;
-	const int width  = candidate.x1 - candidate.x0 + 1;
-	const int height = candidate.y1 - candidate.y0 + 1;
-	if (width < WindowMinWidthPx || height < WindowMinHeightPx ||
-	    width * height < WindowMinAreaPx) {
+	int x = candidate.x0;
+	int y = candidate.y0;
+	int width  = candidate.x1 - candidate.x0 + 1;
+	int height = candidate.y1 - candidate.y0 + 1;
+	// 写追踪只能按 8 像素 planar 格子切矩形，且要求整字节四平面都写过：真窗口
+	// 的边落在格子中间时（实测是/否框 x=302），抽出的候选左边会推到格子边界
+	// 304，资料框动画期分批写入还会丢掉顶部两行（302,286 -> 304,288 144x54）。
+	// YESNO 检测器每帧用粉色块+锚点把真框定位到像素级，候选与检测矩形位置、
+	// 尺寸都够近时，就用检测矩形校正候选，登记的是真实的 144x56。
+	if (yesno_x >= 0 && yesno_y >= 0 && yesno_arts[0].width > 0 &&
+	    yesno_arts[0].height > 0) {
+		const int aw = yesno_arts[0].width;
+		const int ah = yesno_arts[0].height;
+		if (std::abs(x - yesno_x) <= 8 && std::abs(y - yesno_y) <= 8 &&
+		    std::abs(width - aw) <= 8 && std::abs(height - ah) <= 8) {
+			sea2_trace_event("YESNOSNAP %d,%d %dx%d -> %d,%d %dx%d", x, y,
+			                 width, height, yesno_x, yesno_y, aw, ah);
+			x      = yesno_x;
+			y      = yesno_y;
+			width  = aw;
+			height = ah;
+		}
+	}
+	// 事件提问框 / 是-否框这类小面板低于 WindowMinAreaPx，但确实是窗口。
+	// 只有白名单里实测过的精确尺寸才豁免，见 WindowSmallPanelSizes 定义处。
+	const bool small_panel = std::any_of(
+	        std::begin(WindowSmallPanelSizes),
+	        std::end(WindowSmallPanelSizes),
+	        [width, height](const std::pair<int, int>& size) {
+	        return width == size.first && height == size.second;
+	        });
+	if (!small_panel &&
+	    (width < WindowMinWidthPx || height < WindowMinHeightPx ||
+	     width * height < WindowMinAreaPx)) {
 		// 候选可能还会在后续写入里继续长大，先给它重试机会。
 		return WindowAccept::Retry;
 	}
@@ -13251,7 +13727,10 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	        portrait_scene_active || profile_dialog_paper_on_screen ||
 	        (profile_dialog_paint_frame != 0 &&
 	         composite_count - profile_dialog_paint_frame <= 24);
-	if (profile_active &&
+	// 小面板豁免：事件提问框悬浮在资料框纸面上方，中心必然落在资料框外
+	// 矩形内，但它不属于资料框的开合动画；动画中间态尺寸不在 small_panel
+	// 白名单里（实测高 73+，顶带高 41），拿不到豁免。
+	if (profile_active && !small_panel &&
 	    inside_profile_outer_rect(x + width / 2, y + height / 2)) {
 		sea2_trace_event("REJECT profile %d,%d %dx%d", x, y, width, height);
 		return WindowAccept::Reject;
@@ -13310,6 +13789,13 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	int paper_percent = 0;
 	const auto paper = window_paper_color(source, source_width, source_height,
 	                                      x, y, width, height, paper_percent);
+	// 黑色既是合法颜色、又是"无纸色"哨兵（window.paper == 0 会让逐帧活性
+	// 核验整个跳过纸色分支）。主色为黑时不能再声称有纸色证据，占比一律清零；
+	// 真实面板的填充色不是黑色。是/否框关闭后留下的黑色淡出残影曾以此双重
+	// 退化把海面登记成窗口。
+	if (paper == 0) {
+		paper_percent = 0;
+	}
 	int ring_percent   = 0;
 	int weakest_side   = 0;
 	window_ring_stats(source, source_width, source_height, x, y, width, height,
@@ -13319,17 +13805,33 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	// 四边都必须有边框证据。旧的 `|| ring >= WindowRingStrongPercent`
 	// 让最弱边可以是 0：新游戏的天空 / 海面只有一条地平线，整体占比也能
 	// 过线，于是整块被当成窗口。窗口是闭合矩形，四条边都得有边框。
+	// ring 统计的是"与纸色不同"的像素；没有纸色（黑色）时任何彩色像素都算
+	// 边框，证据完全退化。无纸色即无ring证据。
 	const bool strong_ring =
-	        ring_percent >= WindowRingMinPercent &&
+	        paper != 0 && ring_percent >= WindowRingMinPercent &&
 	        weakest_side >= WindowRingSideMinPercent;
 	// 纸色占比高只说明这是一块均匀色，不能单独当窗口：纯天空、海面、
 	// 大块面板的纸色占比都很高。至少要有边框痕迹才放行。
 	const bool solid_paper = paper_percent >= WindowPaperMinPercent &&
 	                         ring_percent >= 20;
-	if (!solid_paper && !strong_ring) {
+	// 无边框的小面板：ring 证据过不了线，纸色占绝对多数时放行。
+	const bool small_panel_paper =
+	        small_panel && paper_percent >= WindowSmallPanelPaperMinPercent;
+	if (!solid_paper && !strong_ring && !small_panel_paper) {
+		// 临时取证（查"浮动面板弃权不生效"后删除）：纸色 / 边框证据差在哪。
+		sea2_trace_event("WINRETRY %d,%d %dx%d paper=%d/%d ring=%d/%d weak=%d/%d small=%d",
+				 x, y, width, height, paper_percent, WindowPaperMinPercent,
+				 ring_percent, WindowRingMinPercent, weakest_side,
+				 WindowRingSideMinPercent, small_panel ? 1 : 0);
 		// 纸色 / 边框还没到位：淡入、逐带上色时很常见，换下一帧重试。
 		return WindowAccept::Retry;
 	}
+	// 临时取证（评估"用内容判据替代尺寸判据"后删除）：放行的候选靠的是哪条
+	// 判据。真窗口应有边框证据（ring / weak 过线），纸面内容带条只有纸色。
+	sea2_trace_event("WINPASS %d,%d %dx%d paper=%d ring=%d weak=%d by=%s%s%s",
+			 x, y, width, height, paper_percent, ring_percent, weakest_side,
+			 solid_paper ? "paper" : "", strong_ring ? "+ring" : "",
+			 small_panel_paper ? "+smallpaper" : "");
 	// 形状匹配（与场景无关，不看颜色）：海水的波光明暗、淡入淡出会整体
 	// 改变颜色，逐像素比色会把底图自身的新一帧误当成新窗口。窗口真正的
 	// 特征是"带来了新的结构"——文字、边框、图标；底图自身的海水、岛屿、
@@ -13351,8 +13853,14 @@ bool window_covered_by_newer(const int x, const int y, const uint32_t order,
 		const auto& other = window_rects[i];
 		// 先比批次号：批次更大的一定是后画的，即使两批之间没有 blit、
 		// blit_order 完全相同。批次相同再比 order。
-		const bool newer = other.batch > batch ||
-		                   (other.batch == batch && other.order > order);
+		// 调用方传 IgnoreWriteBatch 表示"自己只有次序没有批次号，不比批次"：
+		// 那时只比 order。0xffffffff 比所有批次号都大、又和谁都不相等，
+		// 不特判的话下面这条永远判不出"更新"，窗口弃权就是死代码。
+		const bool newer =
+		    batch == IgnoreWriteBatch
+		        ? other.order > order
+		        : (other.batch > batch ||
+		           (other.batch == batch && other.order > order));
 		if (!newer) {
 			continue;
 		}
@@ -13690,6 +14198,10 @@ void window_verify(const uint32_t* source, const int source_width,
 		}
 		int exposed    = 0;
 		int mismatched = 0;
+		// 临时取证（查"关闭资料框后残留低清窗口"后删除）：把纸色采样计数提到
+		// 循环顶层，供下面记录每个窗口被保留/丢弃的原因。
+		int paper_samples = 0;
+		int paper_hits    = 0;
 		for (int s = 0; s < WindowBorderSamples; ++s) {
 			int sx = 0;
 			int sy = 0;
@@ -13723,6 +14235,21 @@ void window_verify(const uint32_t* source, const int source_width,
 			if (window.hidden_frames < 0xffff) {
 				++window.hidden_frames;
 			}
+			// 小面板（事件提问框 / 是/否框）的边框采样点本来就少，指针或相邻
+			// 窗口压住几个点就会落到 keep-hidden。它关闭后若以"露出太少"永久
+			// 保留，恢复阶段会一直把该矩形钉成 4 倍原像素（残留低清矩形）。
+			// 这类面板内容静态，长时间被压住不是正常状态，给一个保留上限。
+			if (window_small_panel_size(window.width, window.height) &&
+			    window.hidden_frames >= WindowSmallPanelHiddenFrames) {
+				sea2_trace_event("VERIFY drop hidden %d,%d %dx%d hidden=%d",
+				                 window.x, window.y, window.width,
+				                 window.height, window.hidden_frames);
+				continue;
+			}
+			// 临时取证（查"关闭资料框后残留低清窗口"后删除）：保留原因=露出太少。
+			sea2_trace_event("VERIFY keep-hidden %d,%d %dx%d exposed=%d hidden=%d",
+					     window.x, window.y, window.width, window.height,
+					     exposed, window.hidden_frames);
 			window_rects[kept++] = window;
 			continue;
 		}
@@ -13734,6 +14261,7 @@ void window_verify(const uint32_t* source, const int source_width,
 		// 对话框已经关闭时，window_restore_pixels 里的"与参考相同就保留高清"
 		// 会让该区域自动恢复高清，残留矩形不会把面板钉在低清上。
 		bool paper_present = false;
+		bool paper_lost    = false;
 		// 纸色几乎完全消失：这个矩形记录的填充色在画面里已经基本不存在，
 		// 说明对应的面板早就关掉了，只是边框采样点恰好还和底图纹理对得上
 		// （地图形状、装饰边框）。这种记录若留着，窗口恢复会把整块区域钉在
@@ -13753,8 +14281,6 @@ void window_verify(const uint32_t* source, const int source_width,
 			const int py0 = std::max(0, window.y);
 			const int px1 = std::min(source_width, window.x + window.width);
 			const int py1 = std::min(source_height, window.y + window.height);
-			int paper_samples = 0;
-			int paper_hits    = 0;
 			for (int sy = py0; sy < py1; sy += 2) {
 				const auto* row = source + static_cast<size_t>(sy) * source_width;
 				for (int sx = px0; sx < px1; sx += 2) {
@@ -13765,37 +14291,74 @@ void window_verify(const uint32_t* source, const int source_width,
 				}
 			}
 			if (paper_samples >= 64 && paper_hits * 100 < paper_samples) {
-				++window.lost_frames;
-				if (window.lost_frames >= WindowLostFrames) {
-					sea2_trace_event(
-					        "VERIFY drop paper %d,%d %dx%d hits=%d/%d",
-					        window.x, window.y, window.width, window.height,
-					        paper_hits, paper_samples);
-					continue;
-				}
+				// 纸色几乎完全消失：面板早就关掉了，只是边框采样点恰好还和
+				// 底图纹理对得上。丢失计数统一在下面累加，这里只置标志。
+				paper_lost = true;
 			}
-			// 纸面还占两成以上：窗口显然还在，边框上的动画不该判它消失。
+			// 纸面还占两成以上只作为"可能还在"的旁证，不再单独证明窗口存活。
 			if (paper_samples >= 64 &&
 			    paper_hits * 100 >= paper_samples * 20) {
 				paper_present = true;
 			}
 		}
-		if (!paper_present &&
-		    mismatched * 100 > exposed * WindowBorderMismatchPercent) {
+		// 小面板（事件提问框 / 是/否框）内容静态，开着时边框签名恒等于登记值
+		// （实测失配为 0），所以存活条件收紧为"边框不符不超过四成、且纸面仍在
+		// 两成以上"。底图上的米黄与纸色相近，不能让"纸色还在"单独给一条已关闭
+		// 的记录续命——那会让恢复阶段每帧把该矩形写回 4 倍原像素，表现为底图上
+		// 残留一个永不消失的低清矩形。
+		const bool small_panel =
+		        window_small_panel_size(window.width, window.height);
+		const int mismatch_limit =
+		        small_panel ? WindowSmallPanelBorderMismatchPercent
+		                    : WindowBorderMismatchPercent;
+		const bool paper_ok =
+		        !(small_panel && window.paper != 0) || paper_present;
+		if (paper_lost || !paper_ok ||
+		    mismatched * 100 > exposed * mismatch_limit) {
 			++window.lost_frames;
 			if (window.lost_frames >= WindowLostFrames) {
 				sea2_trace_event(
-				        "VERIFY drop border %d,%d %dx%d mismatch=%d/%d",
+				        "VERIFY drop border %d,%d %dx%d mismatch=%d/%d limit=%d",
 				        window.x, window.y, window.width, window.height,
-				        mismatched, exposed);
+				        mismatched, exposed, mismatch_limit);
 				continue;
 			}
 		} else {
+			// 只有"纸色还在、边框也对得上"才允许清零失配计数。纸色已经消失时，
+			// 边框恰好和底图对上不能当作"窗口还在"的证据：否则丢失计数每帧被
+			// 清零，永远攒不满 WindowLostFrames，关闭后的矩形记录永生成 stale，
+			// 对应区域一直留在 window_mask 里不恢复高清——即"残留低清矩形"。
 			window.lost_frames = 0;
 		}
+		// 临时取证（查"关闭资料框后残留低清窗口"后删除）：保留原因=核验通过。
+		// present=1 表示纸面仍占两成以上（只对小面板是必要条件）；lost 是连续
+		// 丢帧计数。
+		sea2_trace_event("VERIFY keep %d,%d %dx%d exp=%d mism=%d paper=%d/%d"
+					     " present=%d lost=%d",
+				     window.x, window.y, window.width, window.height,
+				     exposed, mismatched, paper_hits, paper_samples,
+				     paper_present ? 1 : 0, window.lost_frames);
 		window_rects[kept++] = window;
 	}
 	window_rect_count = kept;
+	// 是/否框关闭后，写追踪留下的矩形记录会一直压在盒区上：window_restore_pixels
+	// 每帧把底图写回 4 倍原像素，盒区内的 frame_map_keep 也被一并否决，表现就是
+	// 关框后在底图上残留低清框。检测器已经不再确认这个矩形时立刻删除，不等纸色 /
+	// 边框核验（盒压在底图的纸色上时，核验可能永远凑不满丢失帧数）。
+	if (!sea2_yesno_rect_known()) {
+		size_t pruned = 0;
+		for (size_t i = 0; i < window_rect_count; ++i) {
+			const auto& window = window_rects[i];
+			if (sea2_yesno_rect_close_to(window.x, window.y, window.width,
+			                             window.height)) {
+				sea2_trace_event("YESNOPRUNE %d,%d %dx%d", window.x, window.y,
+				                 window.width, window.height);
+				continue;
+			}
+			window_rects[pruned++] = window;
+		}
+		window_rect_count = pruned;
+	}
 }
 
 // 块级帧差：与上一帧逐块比较，把局部变化块合并成矩形候选。写追踪只覆盖
@@ -14144,6 +14707,13 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 		if (window_occludes_valid && window_occludes[i] == 0) {
 			continue;
 		}
+		// 是/否框是第4层覆盖物：高清素材整块不透明、最后绘制，盒内根本不需要
+		// 恢复成游戏像素。把它并进恢复包围盒，只会把盒区连同写追踪的 8 像素
+		// 格子边界一起写回 4 倍原像素（开框时周边一圈、关框后残留低清框）。
+		if (sea2_yesno_rect_close_to(window.x, window.y, window.width,
+		                             window.height)) {
+			continue;
+		}
 		bx0 = std::min(bx0, std::max(0, window.x));
 		by0 = std::min(by0, std::max(0, window.y));
 		bx1 = std::max(bx1, std::min(source_width, window.x + window.width));
@@ -14158,6 +14728,15 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 			const auto* row = vga_write_accum.data() + y * WindowWriteColumns;
 			for (int c = 0; c < WindowWriteColumns; ++c) {
 				if (row[c] == 0) {
+					continue;
+				}
+				// 盒区里的写入格子不并进恢复范围：是/否框在最后绘制，
+				// 盒内不需要恢复成游戏像素，并进来只会把盒区写回 4 倍原像素。
+				if (sea2_yesno_rect_known() &&
+				    c * 8 >= sea2_yesno_rect_x &&
+				    c * 8 + 8 <= sea2_yesno_rect_x + sea2_yesno_rect_w &&
+				    y >= sea2_yesno_rect_y &&
+				    y < sea2_yesno_rect_y + sea2_yesno_rect_h) {
 					continue;
 				}
 				bx0 = std::min(bx0, c * 8);
@@ -15131,6 +15710,8 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			// 网点标记只在这一帧成立时才保留，跨帧跨画面一律作废。
 			cell.stipple         = false;
 			cell.row_mask        = 0;
+			cell.pointer_hidden  = false;
+			cell.rect_covered    = false;
 			if (was_seen) {
 				++seen_before;
 			}
@@ -15141,8 +15722,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			// 普通识别成功就够了：行掩码只用来判断这一格有多少像素不属于文字。
 			// 掩码为 0 表示整格都被别的东西盖住，此时照样整格画高清再逐像素
 			// 还原——看得见的部分是高清，被盖住的像素原样贴回，两者都不吃亏。
+			int band_fail        = 0;
+			int band_fail_colors = 0;
 			bool readable = identify_text_cell(source, source_width, cell.x, cell.y,
-			                                  record, background, ink, &observed);
+			                                  record, background, ink, &observed,
+			                                  &band_fail, &band_fail_colors);
 			if (readable) {
 				cell.row_mask = text_cell_clean_rows(source, source_width, cell.x,
 				                                     cell.y, observed, background,
@@ -15179,9 +15763,161 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 							cell.seen_this_frame = true;
 							cell.seen_last_frame = true;
 							cell.verified        = true;
+							cell.trace_path      = 2;
 							++seen_now;
 							continue;
 						}
+					}
+				}
+				// 指针遮挡兜底：指针压在笔画上时精确形状匹配必然失败，改按
+				// 记住的字形形状核对（墨色至少占形状 75%，形状外空位至多占
+				// 可见像素 35%）。这次形状核对同时就是"这一格仍属于当前画面"
+				// 的证明——别的画面上像素不可能这么高比例地吻合这一形状，不会
+				// 跨画面重画。认过后照绘制路径整格画高清，指针像素随后逐格
+				// 还原，指针永远在上。
+				if (cell.known && pointer_reaches(cell)) {
+					uint32_t covered_background = 0;
+					uint32_t covered_ink        = 0;
+					if (identify_text_cell_while_covered(
+					            source, source_width, cell.x, cell.y, cell.mask,
+					            covered_background, covered_ink)) {
+						cell.background      = covered_background;
+						cell.ink             = covered_ink;
+						cell.screen_ink      = covered_ink;
+						cell.misses          = 0;
+						cell.row_mask        = 0;
+						cell.seen_this_frame = true;
+						cell.seen_last_frame = true;
+						cell.verified        = true;
+						cell.trace_path      = 3;
+						++seen_now;
+						continue;
+					}
+				}
+				// 对话框、按钮、面板压住一部分笔画：精确匹配会因为压上来的异物
+				// 颜色超限而失败。判据是矩形弃权——比这一格更晚画出的登记遮挡
+				// 矩形内的像素弃权，其余可见像素必须与记住的字形逐像素吻合，
+				// 就说明这一格仍是这个字，并且仍画在当前画面上。认过后照常整格
+				// 画高清，被压的像素在绘制末尾原样贴回，露出的笔画保持高清——
+				// 不再整格退回游戏原始像素，这正是“对话框盖住文字一角、连续
+				// 几个字一起变回繁体”的根因。遮挡物横压行中间列（是/否选择框
+				// 就是这种形态）时旧判据一行干净行都数不出来，弃权判据不受
+				// 遮挡形态影响。
+				if (cell.known) {
+					uint32_t part_background = 0;
+					uint32_t part_ink        = 0;
+					uint16_t part_rows       = 0;
+					int rect_abstained       = 0;
+					int part_fail            = 0;
+					int part_colors          = 0;
+					bool part_ok = identify_text_cell_partly_covered(
+					        source, source_width, cell.x, cell.y, cell.mask,
+					        part_background, part_ink, &part_rows, &part_fail,
+					        &part_colors, cell.order, &rect_abstained);
+					// 面板纸色与文字底纸色相同时，按颜色分不出遮挡，但没被压住
+					// 的行仍与记下的字形和配色逐像素吻合，用这些干净行同样能
+					// 确认这一格还在。
+					if (!part_ok && cell.background != cell.ink) {
+						const uint16_t rows = text_cell_clean_rows(
+						        source, source_width, cell.x, cell.y, cell.mask,
+						        cell.background, cell.ink);
+						int clean = 0;
+						for (uint16_t bits = rows; bits != 0;
+						        bits &= static_cast<uint16_t>(bits - 1)) {
+							++clean;
+						}
+						if (clean >= 3) {
+							part_ok         = true;
+							part_rows       = rows;
+							part_background = cell.background;
+							part_ink        = cell.ink;
+						}
+					}
+					// 资料框开合动画中，带状噪声会碰巧吻合标点的小掩码，让带
+					// 记住字形的标点先于汉字画出（第二次打开才复现：第一次打开
+					// 残留的 known/mask 此时才让部分遮挡路径可用）。动画不平稳
+					// 期间框内不放行部分遮挡，等游戏真正 blit 文字后走精确匹配，
+					// 文字与标点同帧出现。稳定开着时不压制，保住原有的部分遮挡
+					// 修复（是/否选择框压字）。
+					if (part_ok && sea2_in_profile_band(cell.x, cell.y) &&
+					    profile_paper_animating()) {
+						part_ok = false;
+					}
+					// 临时取证（查"是/否框压住一半字形"后删除）：被登记遮挡
+					// 压着的格、以及像素反例失败的格，逐次记录判定细节。
+					if (rect_abstained > 0 || part_fail == 17) {
+						sea2_trace_event(
+						    "PART x=%d y=%d rec=%u ok=%d fail=%d colors=%d "
+						    "abst=%d rows=%u band=%d anim=%d",
+						    cell.x, cell.y,
+						    static_cast<unsigned>(cell.record),
+						    part_ok ? 1 : 0, part_fail, part_colors,
+						    rect_abstained, part_rows,
+						    sea2_in_profile_band(cell.x, cell.y) ? 1 : 0,
+						    profile_paper_animating() ? 1 : 0);
+					}
+					if (part_fail == 17 && rect_abstained == 0) {
+						// 临时取证（查"是/否框弃权不生效"后删除）：
+						// 格内出现最多的两种颜色，用来认出压住这一格的异物。
+						uint32_t f_colors[4] = {};
+						int f_counts[4]      = {};
+						int f_used           = 0;
+						const auto* fcell    = source +
+							static_cast<size_t>(cell.y + ContentYOffset) *
+							    source_width + cell.x;
+						for (int r = 0; r < TextGlyphHeight; ++r) {
+							const auto* frow = fcell +
+							                   static_cast<size_t>(r) *
+							                       source_width;
+							for (int c = 0; c < TextGlyphWidth; ++c) {
+								const auto px = frow[c];
+								int i          = 0;
+								for (; i < f_used; ++i) {
+									if (f_colors[i] == px) {
+										break;
+									}
+								}
+								if (i == f_used && f_used < 4) {
+									f_colors[f_used] = px;
+									++f_used;
+								}
+								if (i < f_used) {
+									++f_counts[i];
+								}
+							}
+						}
+						int f_i0 = 0;
+						int f_i1 = -1;
+						for (int i = 1; i < f_used; ++i) {
+							if (f_counts[i] > f_counts[f_i0]) {
+								f_i1 = f_i0;
+								f_i0 = i;
+							} else if (f_i1 < 0 ||
+							           f_counts[i] > f_counts[f_i1]) {
+								f_i1 = i;
+							}
+						}
+						sea2_trace_event(
+						    "PARTFOREIGN x=%d y=%d c0=%08x n0=%d c1=%08x n1=%d "
+						    "yesno=%d,%d",
+						    cell.x, cell.y, f_colors[f_i0], f_counts[f_i0],
+						    f_i1 >= 0 ? f_colors[f_i1] : 0u,
+						    f_i1 >= 0 ? f_counts[f_i1] : 0, yesno_x,
+						    yesno_y);
+					}
+					if (part_ok) {
+						cell.background      = part_background;
+						cell.ink             = part_ink;
+						cell.screen_ink      = part_ink;
+						cell.row_mask        = part_rows;
+						cell.rect_covered    = rect_abstained > 0;
+						cell.misses          = 0;
+						cell.seen_this_frame = true;
+						cell.seen_last_frame = true;
+						cell.verified        = true;
+						cell.trace_path      = 4;
+						++seen_now;
+						continue;
 					}
 				}
 				// Under the pointer a failure says nothing: the cell itself is
@@ -15189,6 +15925,14 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				// frames in a row drop the record, so a cell the screen change
 				// left behind can never be painted back below the pointer.
 				if (pointer_reaches(cell)) {
+					// 整格被指针盖死、自身像素一都对不上时，标记为"指针藏住"，
+					// 交给绘制阶段用同行邻居是否仍活着来决定画不画。只有当前
+					// 画面已验证过的格子才允许这么做。
+					if (cell.known && cell.verified) {
+						cell.pointer_hidden = true;
+					}
+					cell.trace_path = 0;
+					cell.trace_fail = band_fail;
 					continue;
 				}
 				if (cell.misses < TextCellMissLimit) {
@@ -15202,6 +15946,8 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				if (was_seen) {
 					++vanished;
 				}
+				cell.trace_path = 0;
+				cell.trace_fail = band_fail;
 				continue;
 			}
 			cell.misses = 0;
@@ -15216,7 +15962,52 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			cell.seen_this_frame = true;
 			cell.seen_last_frame = true;
 			cell.verified        = true;
+			cell.trace_path      = 1;
 			++seen_now;
+		}
+		// 临时取证（查完"标点先于文字显示"后与 trace_ 字段一起删除）：
+		// 资料框带内文字格的逐帧状态变化与逐帧汇总。
+		{
+			static int last_total = -1;
+			static int last_seen  = -1;
+			static int last_miss  = -1;
+			int band_total = 0;
+			int band_seen  = 0;
+			int band_miss  = 0;
+			for (auto& cell : text_cells) {
+				if (!sea2_in_profile_band(cell.x, cell.y)) {
+					continue;
+				}
+				++band_total;
+				if (cell.seen_this_frame) {
+					++band_seen;
+				} else {
+					++band_miss;
+				}
+				if (cell.trace_path != cell.trace_prev_path ||
+				    cell.trace_fail != cell.trace_prev_fail) {
+					sea2_trace_event(
+					        "BAND %d,%d prev=%d/%d now=%d/%d rec=%u ch=%04x "
+					        "order=%u ink=%08x bg=%08x",
+					        cell.x, cell.y, cell.trace_prev_path,
+					        cell.trace_prev_fail, cell.trace_path,
+					        cell.trace_fail, static_cast<unsigned>(cell.record),
+					        sea2_trace_record_char(cell.record), cell.order,
+					        cell.ink, cell.background);
+					cell.trace_prev_path = cell.trace_path;
+					cell.trace_prev_fail = cell.trace_fail;
+				}
+			}
+			const bool open = profile_dialog_open();
+			if (open || band_total != last_total || band_seen != last_seen ||
+			    band_miss != last_miss) {
+				sea2_trace_event("BANDSUM total=%d seen=%d fail=%d open=%d",
+				                 band_total, band_seen, band_miss,
+				                 open ? 1 : 0);
+				last_total = band_total;
+				last_seen  = band_seen;
+				last_miss  = band_miss;
+			}
 		}
 		// The screen was replaced when most of the text that was readable a frame
 		// ago is gone. Everything that cannot be read right now then loses its
@@ -15237,7 +16028,33 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 			// 根据残余笔画认旧字并重画"的退路都删除：底层面板的图形文字一旦
 			// 被菜单遮住，就绝不能再借这些路径画回菜单上。
 			if (!cell.seen_this_frame) {
-				continue;
+				// 被指针整格盖死的格子没有像素可核对，画不画在这里定：文字是
+				// 逐行整行写出的，只要同行还有邻居这一帧被识别出来，就说明这一
+				// 行仍画在当前画面上，这一格照记下的字形与颜色整格画高清，指针
+				// 像素随后贴回。找不到活着的邻居就不画，宁可回低清，也不把旧
+				// 画面的字带到新画面上。
+				if (!cell.pointer_hidden || !cell.verified || !cell.known) {
+					continue;
+				}
+				// 同行间距按整屏宽度算，不再卡固定 ±32 像素：主菜单这类界面字距
+				// 近 80 像素，五字一行跨度超过 320，小半径等于永远找不到邻居。
+				// 邻居必须这一帧真从像素里认出来，所以放宽半径只是让"同一行仍
+				// 在屏幕上"这个证据更容易成立，不会把别的界面的字带过来。
+				constexpr int LineEvidenceRadius = 400;
+				bool line_alive = false;
+				for (const auto& other : text_cells) {
+					const int dx = static_cast<int>(other.x) -
+					               static_cast<int>(cell.x);
+					if (other.seen_this_frame && other.y == cell.y &&
+					        dx != 0 && dx >= -LineEvidenceRadius &&
+					        dx <= LineEvidenceRadius) {
+						line_alive = true;
+						break;
+					}
+				}
+				if (!line_alive) {
+					continue;
+				}
 			}
 			const uint16_t record = cell.record;
 			const uint32_t background = cell.background;
@@ -15268,6 +16085,13 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				                       cell.mask, background,
 				                       cell.stipple ? cell.screen_ink : ink,
 				                       cell.stipple, cell.stipple_phase);
+			}
+			// 登记遮挡矩形内的像素最后再贴一遍源像素：矩形里的边框花纹可能
+			// 恰好是笔画色或底纸色，逃过了上面按"颜色是不是文字像素"的还原。
+			if (drawn && cell.rect_covered) {
+				restore_covered_pixels(source, source_width, destination,
+				                       destination_stride, cell.x, cell.y,
+				                       cell.order);
 			}
 		}
 		if (composite_count % 60 == 0) {
