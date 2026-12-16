@@ -1565,11 +1565,14 @@ std::vector<uint8_t> profile_paper_mask;
 //  - 纸面本身（否决"这格还是底图"的记账）只外扩 2 像素，框体描边之外仍是底图；
 //  - 恢复范围要把描边 / 阴影 / 右侧卷轴装饰包进来（实测纸面左 247、外框 240，
 //    右缘装饰到 615），否则边缘会被底图高清盖住或者反过来漏掉；
-//  - 取消装饰外框保护的范围再大一点，保证恢复范围整个落在里面——边界那一圈
-//    才不会一条忽明忽暗的竖条。
+//  - 取消装饰外框保护的范围按资料框实际外框取 8 像素（约 7 像素 + 1 像素余量），
+//    必须小于恢复范围。以前取 18 大于恢复的 16：资料框展开时纸面还没扫到最右
+//    头像（x=512，外框左缘约 504），18 像素的矩形已经先到，把外框提前压成 4×
+//    原像素，留下最右头像左侧的窄原图条；16～18 那圈也不在恢复范围内。
+//    现在 8 < 16，被抑制的外框像素全部落在恢复范围内，边界也不忽明忽暗。
 // 三者都夹在资料框常量附近，检歪了也不会扩成一大片。
-constexpr int ProfilePaperGuard       = 2;
-constexpr int ProfileDialogSkipGuard  = 18;
+constexpr int ProfilePaperGuard         = 2;
+constexpr int ProfileDialogSkipGuard    = 8;
 constexpr int ProfileDialogRestoreGuard = 16;
 
 // 资料框纸面矩形，guard 为外扩量；纸面不在屏上时返回 false。
@@ -5569,6 +5572,13 @@ constexpr int WindowBorderSamples         = 32;
 constexpr int WindowBorderInset           = 2;
 constexpr int WindowPaperMinPercent       = 45;
 constexpr int WindowRingMinPercent        = 50;
+// 只想靠边框证据（不靠纸色）放行的候选，纸色也得有这么多：地图上的装饰
+// 边框、海岸纹理会自带一圈"像边框"的环，纸色只有 20% 出头时环证据
+// 不足以证明是一扇窗口（2026-12-16：左下角 280x50 的地图边框被误登记）。
+constexpr int WindowRingOnlyPaperMinPercent = 30;
+// 宽高比超过这个值的一律不是游戏窗口：正常窗口最宽的是资料框 242x144，
+// 宽扁长条是地平线、装饰纹、卷轴带的形状。
+constexpr int WindowMaxAspectRatio         = 5;
 constexpr int WindowRingSideMinPercent    = 25;
 // 对话框贴着面板时，它有一整条边会和相邻纸面同色，最弱那条边的比例必然很低。
 // 只要整体边框足够强，仍然认定它是窗口，否则真正的对话框永远登记不上，
@@ -10819,6 +10829,12 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			int row_cells = 0;
 			int row_x0    = VgaWidth;
 			int row_x1    = 0;
+			// 本行里已被确认为纸面的连续段。只标记这些段，不再整行填充：
+			// 展开动画中纸带常常被立绘或地图断开，整行 fill 会把断口里的地图
+			// 也标成纸面，那些格子于是不登记底图高清，恢复阶段也不碰它们，
+			// 就在框体边缘留下一条位置固定、掉回 4 倍原像素的横带。
+			std::array<std::pair<int, int>, 32> row_segments = {};
+			size_t row_segment_count = 0;
 			while (sx < ProfileDialogRight) {
 				const auto color = prow[sx] & 0x00ffffffu;
 				auto end         = sx + 1;
@@ -10838,6 +10854,9 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					paper_x1 = std::max(paper_x1, end);
 					paper_y0 = std::min(paper_y0, sy);
 					paper_y1 = std::max(paper_y1, sy + 2);
+					if (row_segment_count < row_segments.size()) {
+						row_segments[row_segment_count++] = {sx, end};
+					}
 				}
 				sx = end;
 			}
@@ -10853,8 +10872,11 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					}
 					auto* mrow = profile_paper_mask.data() +
 					             static_cast<size_t>(screen_y) * VgaWidth;
-					std::fill(mrow + row_x0, mrow + row_x1,
-					          static_cast<uint8_t>(1));
+					for (size_t s = 0; s < row_segment_count; ++s) {
+						std::fill(mrow + row_segments[s].first,
+						          mrow + row_segments[s].second,
+						          static_cast<uint8_t>(1));
+					}
 				}
 			}
 		}
@@ -13709,7 +13731,11 @@ bool window_shape_matches_reference(const WindowCandidate& candidate,
 	                 candidate.y0, candidate.x1 - candidate.x0 + 1,
 	                 candidate.y1 - candidate.y0 + 1, iou,
 	                 background.count(), candidate.mask.count());
-	return iou >= WindowShapeIouMinPercent;
+	// 宽扁矩形的形状分更容易被装饰纹理凑出来，门槛相应提高。
+	const int width = candidate.x1 - candidate.x0 + 1;
+	const int iou_min =
+	        width > 260 ? WindowShapeIouMinPercent + 7 : WindowShapeIouMinPercent;
+	return iou >= iou_min;
 }
 
 WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
@@ -13845,7 +13871,8 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	// 边框，证据完全退化。无纸色即无ring证据。
 	const bool strong_ring =
 	        paper != 0 && ring_percent >= WindowRingMinPercent &&
-	        weakest_side >= WindowRingSideMinPercent;
+	        weakest_side >= WindowRingSideMinPercent &&
+	        paper_percent >= WindowRingOnlyPaperMinPercent;
 	// 纸色占比高只说明这是一块均匀色，不能单独当窗口：纯天空、海面、
 	// 大块面板的纸色占比都很高。至少要有边框痕迹才放行。
 	const bool solid_paper = paper_percent >= WindowPaperMinPercent &&
@@ -13853,6 +13880,15 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	// 无边框的小面板：ring 证据过不了线，纸色占绝对多数时放行。
 	const bool small_panel_paper =
 	        small_panel && paper_percent >= WindowSmallPanelPaperMinPercent;
+	// 宽扁长条和窄高竖条都不是窗口：地平线、装饰边框、卷轴纹常被边框证据
+	// 误认成窗口的四条边。正常窗口最宽的是资料框 242x144、最窄的是 104x128，
+	// 两个方向的宽高比都远小于 5。
+	if (height > 0 && width > 0 &&
+	    (width > height * WindowMaxAspectRatio ||
+	     height > width * WindowMaxAspectRatio)) {
+		sea2_trace_event("REJECT aspect %d,%d %dx%d", x, y, width, height);
+		return WindowAccept::Reject;
+	}
 	if (!solid_paper && !strong_ring && !small_panel_paper) {
 		// 临时取证（查"浮动面板弃权不生效"后删除）：纸色 / 边框证据差在哪。
 		sea2_trace_event("WINRETRY %d,%d %dx%d paper=%d/%d ring=%d/%d weak=%d/%d small=%d",
@@ -14539,7 +14575,8 @@ void window_frame_diff_candidates(const uint32_t* source,
 		const bool strong_ring =
 		        ring_percent >= WindowRingMinPercent &&
 		        (weakest_side >= WindowRingSideMinPercent ||
-		         ring_percent >= WindowRingStrongPercent);
+		         ring_percent >= WindowRingStrongPercent) &&
+		        paper_percent >= WindowRingOnlyPaperMinPercent;
 		if (paper_percent < WindowPaperMinPercent && !strong_ring) {
 			return;
 		}
@@ -14820,8 +14857,8 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 	// 保证纸面始终压住底图，展开 / 收起过程也不例外。
 	// 资料框只按本帧纸面扫描给出的实际范围恢复（开合动画期间纸面比整个矩形
 	// 小，整块矩形全并进来会把还没被纸面盖住的底图提前退回原像素）。外扩量
-	// 小于 inside_profile_dialog 的外扩量：恢复范围整个落在"取消装饰外框保护"
-	// 的范围里，边界那一圈才不会忽明忽暗。
+	// 大于 inside_profile_dialog 的外扩量（16 > 8）：被取消外框保护的像素全部
+	// 落在恢复范围里，恢复边界外侧仍是受保护的高清外框，不会忽明忽暗。
 	{
 		int px0 = 0;
 		int py0 = 0;
