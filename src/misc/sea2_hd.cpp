@@ -171,7 +171,13 @@ void sea2_trace_event(const char* fmt, ...)
 	std::vfprintf(file, fmt, args);
 	va_end(args);
 	std::fputc('\n', file);
-	std::fflush(file);
+	// 逐行 fflush 在建筑内每帧几十条日志时会明显拖慢帧率；改为批量刷盘，
+	// 正常退出或缓冲满时才落盘。崩溃最多丢失最后几十行。
+	static int pending = 0;
+	if (++pending >= 64) {
+		pending = 0;
+		std::fflush(file);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1258,8 @@ enum class Sea2Scene {
 	Sailing,
 	Battle,
 	Duel,
+	// 酒馆赌博菜单（二十一点 / 骰子）整屏画面，底图为 GRAPH/graph-027。
+	Gambling,
 	Other,
 };
 
@@ -1287,6 +1295,7 @@ const char* scene_name(const Sea2Scene scene)
 	case Sea2Scene::Sailing: return "Sailing";
 	case Sea2Scene::Battle: return "Battle";
 	case Sea2Scene::Duel: return "Duel";
+	case Sea2Scene::Gambling: return "Gambling";
 	case Sea2Scene::Other: return "Other";
 	case Sea2Scene::Unknown: break;
 	}
@@ -1302,6 +1311,30 @@ bool scene_gate_detect_phase()
 {
 	return scene_probe_pending || sea2_scene == Sea2Scene::Unknown;
 }
+
+// GRAPH 管线（计算器 + 彩色事件插画）：
+// - 计算器只在港口建筑内出现，港口主界面（非建筑内）不运行；
+// - 事件插画还会在航海、战斗等场景出现，这些场景也运行 GRAPH 管线。
+bool scene_gate_allows_graph_pictures()
+{
+	if (scene_gate_detect_phase()) {
+		return false;
+	}
+	if (sea2_scene == Sea2Scene::Port) {
+		return scene_in_building;
+	}
+	switch (sea2_scene) {
+	case Sea2Scene::Sailing:
+	case Sea2Scene::Battle:
+	case Sea2Scene::Duel:
+	case Sea2Scene::Other:
+		return true;
+	default:
+		return false;
+	}
+}
+
+
 
 // 舰船图：港口（船厂/舰队）、建筑内（造船厂）、海上（编成面板）
 bool scene_gate_allows_ship_pictures()
@@ -5520,11 +5553,168 @@ constexpr int WindowWriteColumns = 80;   // planar 每行字节数（640/8）
 constexpr int WindowWriteRows    = 480;
 constexpr int WindowWriteBytes   = WindowWriteColumns * WindowWriteRows;
 
-constexpr int WindowMinWidthPx   = 64;
-constexpr int WindowMinHeightPx  = 48;
-// 够大的才算窗口。头像框、标签、局部重绘这类小块一旦登记就会 mask 住一片
-// 底图，面板关闭后要好几百毫秒才撤销，看起来就是残留了一块低清。
-constexpr int WindowMinAreaPx    = 160 * 80;
+// 窗口识别阈值按场景分组。不同场景的界面尺寸、纸面分割方式、存活判据差异
+// 很大（例如建筑内菜单只有 75x97，港口整屏则要防装饰纹理误登记）。所有阈值
+// 集中放进 Profile，各识别函数只读取当前场景对应的一套，避免调一个场景的
+// 阈值时把其它场景的判据一起改掉。新增场景特殊规则时在 window_profile_active
+// 里分流并新增一套配置，不要在识别流程里散落 scene_in_building 条件。
+struct WindowProfile {
+	int min_width;
+	int min_height;
+	int min_area;
+	int paper_min_percent;
+	int ring_min_percent;
+	int ring_strong_percent;
+	int ring_side_min_percent;
+	int ring_only_paper_min_percent;
+	int solid_paper_ring_min_percent;
+	int small_panel_paper_min_percent;
+	int border_mismatch_percent;
+	int small_panel_border_mismatch_percent;
+	int min_exposed_samples;
+	int lost_frames;
+	int candidate_age;
+	uint32_t candidate_stable_frames;
+	uint32_t accum_still_batches;
+	int candidate_retry_limit;
+	// 样式扫描（纸面块检测）
+	int style_min_span;
+	int style_min_paper_percent;
+	int style_ink_gap;
+	int style_max_ink_gap;
+	bool style_break_on_frame_gap;
+	int style_min_block_width;
+	int style_min_block_height;
+	int style_narrow_block_max_width;
+	int style_narrow_block_border_margin;
+	int style_min_overlap_percent;
+	// 形状化窗口检测与边框环核验
+	int flat_min_fill_percent;
+	int border_ring_band;
+	int border_ring_side_min_percent;
+	// 与底图参考逐像素相同的占比达到此值则视为底图面板重绘（0=关闭）
+	int base_same_reject_percent;
+	// 面积门槛豁免（建筑内小菜单）
+	bool allow_small_area;
+	int small_area_paper_min_percent;
+	int small_area_ring_min_percent;
+	int small_area_side_min_percent;
+	// 建筑内从左侧开始的大片横向重绘不算窗口
+	int reject_left_wide_x_max;
+	int reject_left_wide_min_width;
+	// 形状匹配
+	int shape_iou_min_percent;
+	int shape_iou_wide_extra;
+};
+
+const WindowProfile& window_profile_default()
+{
+	// 通用场景：港口、航海、新游戏、赌博等。沿用原有严格门槛。
+	static const WindowProfile profile = {
+	        .min_width                         = 64,
+	        .min_height                        = 48,
+	        // 够大的才算窗口。头像框、标签、局部重绘这类小块一旦登记就会
+	        // mask 住一片底图，面板关闭后要好几百毫秒才撤销，看起来就是残留
+	        // 了一块低清。
+	        .min_area                          = 160 * 80,
+	        .paper_min_percent                 = 45,
+	        .ring_min_percent                  = 50,
+	        .ring_strong_percent               = 50,
+	        .ring_side_min_percent             = 25,
+	        .ring_only_paper_min_percent       = 30,
+	        .solid_paper_ring_min_percent      = 20,
+	        .small_panel_paper_min_percent     = 55,
+	        .border_mismatch_percent           = 75,
+	        .small_panel_border_mismatch_percent = 40,
+	        .min_exposed_samples               = 8,
+	        .lost_frames                       = 3,
+	        .candidate_age                     = 4,
+	        .candidate_stable_frames           = 2,
+	        .accum_still_batches               = 4,
+	        .candidate_retry_limit             = 3,
+	        .style_min_span                    = 96,
+	        .style_min_paper_percent           = 45,
+	        .style_ink_gap                     = 28,
+	        .style_max_ink_gap                 = 28,
+	        .style_break_on_frame_gap          = false,
+	        .style_min_block_width             = 96,
+	        .style_min_block_height            = 40,
+	        .style_narrow_block_max_width      = 0,
+	        .style_narrow_block_border_margin  = 0,
+	        .style_min_overlap_percent         = 70,
+	        .flat_min_fill_percent             = 55,
+	        .border_ring_band                  = 0,
+	        .border_ring_side_min_percent      = 0,
+	        .base_same_reject_percent          = 0,
+	        .allow_small_area                  = false,
+	        .small_area_paper_min_percent      = 0,
+	        .small_area_ring_min_percent       = 0,
+	        .small_area_side_min_percent       = 0,
+	        .reject_left_wide_x_max            = 0,
+	        .reject_left_wide_min_width        = 0,
+	        .shape_iou_min_percent             = 85,
+	        .shape_iou_wide_extra              = 7,
+	};
+	return profile;
+}
+
+const WindowProfile& window_profile_building()
+{
+	// 建筑内：界面较小（码头主菜单实测约 75x97），菜单/面板都是整块一次性
+	// 画完的，候选年龄与稳定帧压到最低；样式扫描放宽窄纸面与文字间隙，但要
+	// 用更硬的纸色 + 四边边框证据防止小块纸色纹理误登记。
+	static const WindowProfile profile = {
+	        .min_width                         = 64,
+	        .min_height                        = 48,
+	        .min_area                          = 64 * 48,
+	        .paper_min_percent                 = 45,
+	        .ring_min_percent                  = 50,
+	        .ring_strong_percent               = 50,
+	        .ring_side_min_percent             = 25,
+	        .ring_only_paper_min_percent       = 30,
+	        .solid_paper_ring_min_percent      = 20,
+	        .small_panel_paper_min_percent     = 55,
+	        .border_mismatch_percent           = 75,
+	        .small_panel_border_mismatch_percent = 40,
+	        .min_exposed_samples               = 8,
+	        .lost_frames                       = 3,
+	        .candidate_age                     = 1,
+	        .candidate_stable_frames           = 1,
+	        .accum_still_batches               = 1,
+	        .candidate_retry_limit             = 3,
+	        .style_min_span                    = 48,
+	        .style_min_paper_percent           = 30,
+	        .style_ink_gap                     = 28,
+	        .style_max_ink_gap                 = 44,
+	        .style_break_on_frame_gap          = true,
+	        .style_min_block_width             = 48,
+	        .style_min_block_height            = 40,
+	        .style_narrow_block_max_width      = 96,
+	        .style_narrow_block_border_margin  = 9,
+	        .style_min_overlap_percent         = 70,
+	        .flat_min_fill_percent             = 65,
+	        .border_ring_band                  = 6,
+	        .border_ring_side_min_percent      = 75,
+	        .base_same_reject_percent          = 75,
+	        .allow_small_area                  = true,
+	        .small_area_paper_min_percent      = 50,
+	        .small_area_ring_min_percent       = 50,
+	        .small_area_side_min_percent       = 25,
+	        .reject_left_wide_x_max            = 96,
+	        .reject_left_wide_min_width        = 384,
+	        .shape_iou_min_percent             = 85,
+	        .shape_iou_wide_extra              = 7,
+	};
+	return profile;
+}
+
+const WindowProfile& window_profile_active()
+{
+	// 目前识别流程只分“建筑内”和“通用”两套上下文。后续若某个场景（航海、
+	// 新游戏、赌博等）需要独立阈值，在这里按 sea2_scene / 场景状态分流即可。
+	return scene_in_building ? window_profile_building()
+	                         : window_profile_default();
+}
 // 事件提问框（实测约 192x48）与是/否确认框（约 144x56）都远小于
 // WindowMinAreaPx，旧尺寸门会让它们重试几次后静默丢弃，从未登记成窗口，
 // 压在它们下面的文字格因此弃权不到、整格掉回原版低清。豁免只认白名单里
@@ -5543,12 +5733,11 @@ constexpr std::pair<int, int> WindowSmallPanelSizes[] = {
 };
 // 小面板有时没有可见边框（纯色纸面的提问框），ring 证据永远过不了线；
 // 纸色占绝对多数时直接放行。
-constexpr int WindowSmallPanelPaperMinPercent = 55;
+// 小面板纸色占比与失配门槛见 WindowProfile。
 // 小面板（事件提问框 / 是/否确认框）的内容是静态的，开着时边框签名恒等于
 // 登记值（实测失配恒为 0），因此存活核验可以比普通窗口严得多。底图上的
 // 米黄很容易和纸色相近，只靠"纸色还在"证明不了窗口还在：关框后记录若永生，
 // window_restore_pixels 会每帧把该矩形写回 4 倍原像素（残留低清矩形）。
-constexpr int WindowSmallPanelBorderMismatchPercent = 40;
 // 小面板被压住（能核对的边框采样点太少）时允许保留的上限帧数。超过说明
 // 它早就关掉了，只是"露出太少"这条规则在给它续命。
 constexpr int WindowSmallPanelHiddenFrames = 180;
@@ -5570,46 +5759,11 @@ constexpr int WindowSpanOverlapPercent  = 50;
 
 constexpr int WindowBorderSamples         = 32;
 constexpr int WindowBorderInset           = 2;
-constexpr int WindowPaperMinPercent       = 45;
-constexpr int WindowRingMinPercent        = 50;
-// 只想靠边框证据（不靠纸色）放行的候选，纸色也得有这么多：地图上的装饰
-// 边框、海岸纹理会自带一圈"像边框"的环，纸色只有 20% 出头时环证据
-// 不足以证明是一扇窗口（2026-12-16：左下角 280x50 的地图边框被误登记）。
-constexpr int WindowRingOnlyPaperMinPercent = 30;
 // 宽高比超过这个值的一律不是游戏窗口：正常窗口最宽的是资料框 242x144，
 // 宽扁长条是地平线、装饰纹、卷轴带的形状。
-constexpr int WindowMaxAspectRatio         = 5;
-constexpr int WindowRingSideMinPercent    = 25;
-// 对话框贴着面板时，它有一整条边会和相邻纸面同色，最弱那条边的比例必然很低。
-// 只要整体边框足够强，仍然认定它是窗口，否则真正的对话框永远登记不上，
-// "窗口覆盖范围内停画"就无从谈起。
-// 建筑里的固定菜单框（市场商品列表等）也有一面与面板同色，实测整体边框
-// 67%、最弱边 12%；右侧信息面板上的贴边窗口实测整体边框 53%、最弱边 0%，
-// 因此整体门限取 50%（不能再高，否则这类窗口永远登记不上，面板高清透进
-// 对话框）。误登记的代价已经很小：真正属于框体自己的重绘会在
-// rect_is_overlay / RECTKEEP 那一步被撤回。
-constexpr int WindowRingStrongPercent     = 50;
-// 边框签名只用来判断"窗口还在不在"。游戏的面板/菜单边框带点阵抖动，指针
-// 高亮或菜单重画会让签名取样点颜色在两种纸色之间翻转，实测右侧菜单稳定在
-// 40%~53% 的不一致；35% 会在窗口仍然开着的时候把它作废（作废后不会再登记，
-// 面板高清就一直透进菜单）。真正的消失（菜单关闭、面板露出来）会让边框
-// 颜色整体改变，不一致接近 100%。因此门槛取 65%，重叠的误判由每帧的
-// rect_is_overlay 撤回。
-constexpr int WindowBorderMismatchPercent = 75;
-constexpr int WindowMinExposedSamples     = 8;
-// 展开 / 收起动画、面板重绘的中间帧会让边框采样点短暂对不上（实测刚过 65%），
-// 一帧失配就删窗口会让面板在动画中反复丢失、高清底图透进来。容忍连续几帧
-// 失配；真正关闭时边框颜色整体改变，连续多帧都会失配，仍然会被丢弃。
-constexpr int WindowLostFrames            = 3;
-constexpr int WindowCandidateAge          = 4;
-// 候选矩形要连续这么多帧不再扩大，才算界面真的画完了。展开 / 收起的动画
-// 每帧都在长大，这时登记会把中间态当窗口，底图跟着整块掉回 4 倍原始像素。
-constexpr uint32_t WindowCandidateStableFrames = 2;
+constexpr int WindowMaxAspectRatio        = 5;
 // 一直在变（动画）的候选超过这个年龄就丢掉，不登记，免得占着候选表。
 constexpr int WindowCandidateMaxAge       = 16;
-// 验收失败后允许用后续帧重试的次数。淡入、逐带上色期间画面一直在变，
-// 一次验收失败就丢弃候选会让整块菜单永久漏识别；给几帧容错即可补上。
-constexpr int WindowCandidateRetryLimit   = 3;
 // 遮挡判定按这么高的行带做：面板展开 / 收起时只停真正被盖住的那几带。
 constexpr int WindowBandHeight            = 16;
 constexpr int WindowMaxScreenPercent      = 60;
@@ -5628,8 +5782,6 @@ constexpr size_t MaxWindowCandidates = 8;
 constexpr int WindowMergeIouMinPercent     = 20;
 // 形状匹配：块内这么多比例的采样点关系位与底图一致，这块算"还是底图"。
 constexpr int WindowShapeBlockMatchPercent = 80;
-// 候选覆盖的块里"仍然像底图"的块占比达到这个值，整个候选判定为底图。
-constexpr int WindowShapeIouMinPercent     = 85;
 
 // ---- 块级帧差与样式块表共用的 8×8 分块 ----
 // 写追踪只挂在 VGA planar 写入这一个漏斗上，链式写入 / DMA / 模式切换的
@@ -5669,7 +5821,6 @@ bool vga_write_dirty = false;
 std::array<uint8_t, WindowWriteBytes> vga_write_accum = {};
 uint32_t vga_write_accum_batches = 0;
 uint32_t vga_write_accum_still   = 0;
-constexpr uint32_t WindowAccumStillBatches = 4;
 constexpr uint32_t WindowAccumMaxBatches   = 16;
 // 这一批写入发生时的 blit_order。窗口登记时用它当 order，才能和数字格自己
 // 记录的 order 比较先后：窗口 order 更大 = 窗口画在数字之上。
@@ -9012,6 +9163,20 @@ bool scene_pictures_attempted                 = false;
 // 本帧命中的内景小画（SCENES），供场景识别读取。
 const ScenePictureArt* scene_picture_art = nullptr;
 
+// 建筑内景锁定：内景固定在 (104,56)、进建筑后直到下一次场景切换（黑屏）
+// 都不会变化。匹配到一次且颜色变换回到恒等后，后续帧不再重新识别/遍历
+// SCENES 图，只按锁定时记录的色块颜色逐像素贴高清。
+struct BuildingLockedInterior {
+	const ScenePictureArt* art = nullptr;
+	int class_count = 0;
+	std::array<std::array<uint32_t, ShopPictureMaxClassColors>,
+	           ShopPictureMaxPalette>
+	        class_colors = {};
+	std::array<std::array<int, ShopPictureMaxClassColors>, ShopPictureMaxPalette>
+	        class_counts = {};
+};
+BuildingLockedInterior building_locked_interior = {};
+
 // 本帧已经被高清素材（立绘、内景小画）占据的源像素。
 //
 // 本帧被第1层判定为"仍是底图本身"的格子（belongs 通过）。海面波动、
@@ -9235,18 +9400,27 @@ struct SceneFolderSpec {
 	bool recognize_only;
 	// true = 低清参考可以缺失；缺失时以高清图为准建条目，进场景后自举参考。
 	bool low_optional;
+	// 只加载目录里这个文件名（例如 GRAPH 目录只收赌博底图 graph-027）；
+	// nullptr 表示加载目录里的全部图片。
+	const char* only_name;
 };
 
 constexpr SceneFolderSpec SceneFolders[] = {
         {"SCENES", ShopPictureX, ShopPictureY,
-         ShopPictureWidth, ShopPictureHeight, false, false, false},
+         ShopPictureWidth, ShopPictureHeight, false, false, false, nullptr},
         {"FRAMES", FramePictureX, FramePictureY,
-         FramePictureWidth, FramePictureHeight, true, false, true},
+         FramePictureWidth, FramePictureHeight, true, false, true, nullptr},
         // 新游戏选人界面底图（GRAPH2 记录 1）：整屏 640x400，落在 (0,40)。
         // 6 个头像框由游戏在底图之后画，高清图里对应的黑框会被逐格比对
         // 自动跳过。
         {"NEWGAME", FramePictureX, FramePictureY,
-         FramePictureWidth, FramePictureHeight, true, false, false},
+         FramePictureWidth, FramePictureHeight, true, false, false, nullptr},
+        // 酒馆赌博场景（二十一点 / 骰子）的整屏底图：GRAPH/graph-027，
+        // 640x400，落在 (0,40)。GRAPH 目录其余是窗口/插画，不归底图管线，
+        // 因此用 only_name 只收这一张。
+        {"GRAPH", FramePictureX, FramePictureY,
+         FramePictureWidth, FramePictureHeight, true, false, false,
+         "graph-027-640x400.png"},
 };
 
 void preload_scene_pictures()
@@ -9314,6 +9488,9 @@ void preload_scene_pictures()
 			}
 			if (name.size() <= PngSuffixLen ||
 			    name.compare(name.size() - PngSuffixLen, PngSuffixLen, PngSuffix) != 0) {
+				continue;
+			}
+			if (folder.only_name != nullptr && name != folder.only_name) {
 				continue;
 			}
 			ScenePictureArt art = {};
@@ -9594,6 +9771,12 @@ void draw_scene_picture(const ScenePictureArt& art, const uint32_t* source,
 	                      std::abs(fit[0].offset) < 0.5 &&
 	                      std::abs(fit[1].offset) < 0.5 &&
 	                      std::abs(fit[2].offset) < 0.5;
+	if (identity) {
+		building_locked_interior.art         = &art;
+		building_locked_interior.class_count = class_count;
+		building_locked_interior.class_colors = class_colors;
+		building_locked_interior.class_counts = class_counts;
+	}
 	const auto modulate = [&fit](const uint32_t pixel) {
 		uint32_t out = pixel & 0xff000000u;
 		for (auto channel = 0; channel < 3; ++channel) {
@@ -9679,6 +9862,75 @@ void draw_scene_picture(const ScenePictureArt& art, const uint32_t* source,
 				}
 				continue;
 			}
+			for (int dy = 0; dy < HdScale; ++dy) {
+				std::memcpy(drow + static_cast<size_t>(dy) * destination_stride +
+		                            x * HdScale,
+		                    tile + static_cast<size_t>(dy) * high_stride,
+		                    HdScale * sizeof(uint32_t));
+			}
+		}
+	}
+}
+
+// 建筑内景已锁定后的快速绘制：不再做颜色统计/匹配，只按锁定时的色块颜色
+// 判断当前像素是否仍属于内景（指针、面板、淡出覆盖处自动跳过），贴上高清。
+void draw_scene_picture_cached(const uint32_t* source, const int source_width,
+                               uint32_t* destination,
+                               const int destination_stride)
+{
+	const auto& locked = building_locked_interior;
+	if (locked.art == nullptr || source_width != VgaWidth) {
+		return;
+	}
+	const auto& art = *locked.art;
+	scene_picture_art = &art;
+	const auto belongs = [&](const uint8_t cls, const uint32_t color) {
+		const auto& colors     = locked.class_colors[cls];
+		const auto& counts     = locked.class_counts[cls];
+		const auto class_total = static_cast<int>(art.class_pixels[cls]);
+		for (auto k = 0; k < ShopPictureMaxClassColors; ++k) {
+			if (counts[k] == 0) {
+				continue;
+			}
+			if (k > 0 && counts[k] * 100 <
+			                     class_total * ShopPictureSecondColorPercent) {
+				continue;
+			}
+			int difference = 0;
+			for (auto channel = 0; channel < 3; ++channel) {
+				const auto shift = channel * 8;
+				const auto a     = static_cast<int>((color >> shift) & 0xff);
+				const auto b     = static_cast<int>((colors[k] >> shift) & 0xff);
+				difference += a > b ? a - b : b - a;
+			}
+			if (difference <= ShopPictureTolerance) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const int high_stride = art.width * HdScale;
+	for (int y = 0; y < art.height; ++y) {
+		const auto* srow =
+		        source + static_cast<size_t>(art.y + y) * source_width + art.x;
+		const auto* crow = art.classes.data() +
+		                   static_cast<size_t>(y) * art.width;
+		const auto* hrow = art.high.data() +
+		                   static_cast<size_t>(y * HdScale) * high_stride;
+		auto* drow = destination +
+		             static_cast<size_t>(art.y + y) * HdScale * destination_stride +
+		             art.x * HdScale;
+		for (int x = 0; x < art.width; ++x) {
+			if (!belongs(crow[x], srow[x])) {
+				continue;
+			}
+			const int sx = art.x + x;
+			const int sy = art.y + y;
+			if (sx >= 0 && sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
+				frame_hd_art[static_cast<size_t>(sy) * VgaWidth + sx] = 1;
+			}
+			const auto* tile = hrow + x * HdScale;
 			for (int dy = 0; dy < HdScale; ++dy) {
 				std::memcpy(drow + static_cast<size_t>(dy) * destination_stride +
 		                            x * HdScale,
@@ -11492,6 +11744,20 @@ bool main_menu_text_matches()
 	       screen_text_contains(TitleSimplified, true);
 }
 
+// 酒馆赌博场景判别：菜单里有“二十一点”（繁/简）。菜单一出现文字格就可读，
+// 比整屏底图比对更早、更稳定。
+bool gambling_text_matches()
+{
+	static constexpr char32_t TitleTraditional[] = {0x4E8C, 0x5341, 0x4E00,
+	                                               0x9EDE, 0};
+	static constexpr char32_t TitleSimplified[]  = {0x4E8C, 0x5341, 0x4E00,
+	                                               0x70B9, 0};
+	return screen_text_contains(TitleTraditional, false) ||
+	       screen_text_contains(TitleTraditional, true) ||
+	       screen_text_contains(TitleSimplified, false) ||
+	       screen_text_contains(TitleSimplified, true);
+}
+
 // 每个场景一条独立的整屏图入口，只挑自己那张参考图。共用的是底层的
 // 颜色投票 / 逐格校验 / HD 粘贴，场景判断与调用时机由外层负责。
 void draw_newgame_picture(const uint32_t* source, const int source_width,
@@ -11499,6 +11765,18 @@ void draw_newgame_picture(const uint32_t* source, const int source_width,
 {
 	for (auto& art : scene_pictures) {
 		if (art.masked && art.folder == "NEWGAME") {
+			draw_frame_picture(art, source, source_width, destination,
+			                   destination_stride);
+		}
+	}
+}
+
+void draw_gambling_picture(const uint32_t* source, const int source_width,
+                           uint32_t* destination, const int destination_stride)
+{
+	for (auto& art : scene_pictures) {
+		if (art.masked && art.folder == "GRAPH" &&
+		    art.name == "graph-027-640x400") {
 			draw_frame_picture(art, source, source_width, destination,
 			                   destination_stride);
 		}
@@ -11573,6 +11851,147 @@ bool scene_probe_rect_changed(const uint32_t* source, const int source_width)
 	return changed;
 }
 
+// 建筑菜单文字识别：进建筑时菜单不被遮挡，文字格可读后就能用当前画面
+// 文字签名去查“文字签名 → SCENES 内景图”映射表，直接只核对/绘制对应的
+// 一张内景图，不再每帧遍历 16 张；映射表查不到（首次遇到某建筑、或淡入
+// 最初几帧文字还没登记）时才回退遍历全部 SCENES 图作兜底，匹配成功后把
+// 这次的文字签名与图名记进映射表，之后再进同一菜单直接命中。
+struct BuildingTextBinding {
+	uint64_t signature  = 0;
+	std::string scene_name = {};
+};
+std::vector<BuildingTextBinding> building_text_bindings = {};
+const ScenePictureArt* building_last_interior_art        = nullptr;
+constexpr size_t BuildingTextMaxBindings = 128;
+constexpr size_t BuildingTextMinCells    = 3;
+
+const ScenePictureArt* find_scene_interior_art(const std::string& name)
+{
+	for (const auto& art : scene_pictures) {
+		if (!art.masked && art.folder == "SCENES" && art.name == name) {
+			return &art;
+		}
+	}
+	return nullptr;
+}
+
+void append_utf8(std::string& out, const uint32_t code)
+{
+	if (code == 0) {
+		out.push_back('?');
+	} else if (code < 0x80) {
+		out.push_back(static_cast<char>(code));
+	} else if (code < 0x800) {
+		out.push_back(static_cast<char>(0xc0 | (code >> 6)));
+		out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
+	} else if (code < 0x10000) {
+		out.push_back(static_cast<char>(0xe0 | (code >> 12)));
+		out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
+		out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
+	} else {
+		out.push_back(static_cast<char>(0xf0 | (code >> 18)));
+		out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3f)));
+		out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3f)));
+		out.push_back(static_cast<char>(0x80 | (code & 0x3f)));
+	}
+}
+
+struct BuildingTextSnapshot {
+	uint64_t signature = 0;
+	std::string preview = {};
+};
+
+BuildingTextSnapshot building_text_snapshot()
+{
+	struct Item {
+		uint16_t y;
+		uint16_t x;
+		uint16_t record;
+	};
+	std::vector<Item> items = {};
+	for (const auto& cell : text_cells) {
+		if (!cell.known || cell.record == 0 || !cell.verified) {
+			continue;
+		}
+		// seen_this_frame 在上一帧文字管线里置位；层1绘制发生时它正代表
+		// 当前画面上仍可读的文字格，旧画面的残留格不会混进来。
+		if (!cell.seen_this_frame && !cell.pointer_hidden) {
+			continue;
+		}
+		items.push_back({cell.y, cell.x, cell.record});
+	}
+	BuildingTextSnapshot snapshot = {};
+	if (items.size() < BuildingTextMinCells) {
+		return snapshot;
+	}
+	std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+		if (a.y != b.y) {
+			return a.y < b.y;
+		}
+		return a.x < b.x;
+	});
+	uint64_t hash  = 1469598103934665603ull;
+	uint16_t last_y = 0xffff;
+	std::string preview;
+	for (const auto& item : items) {
+		if (item.y != last_y) {
+			hash ^= 0x1fu;
+			hash *= 1099511628211ull;
+			if (!preview.empty() && preview.size() < 120) {
+				preview += " / ";
+			}
+			last_y = item.y;
+		}
+		hash ^= item.record;
+		hash *= 1099511628211ull;
+		if (preview.size() < 120) {
+			auto code = SEA2_HD_GlyphSimplified(item.record);
+			if (code == 0) {
+				code = SEA2_HD_GlyphTraditional(item.record);
+			}
+			append_utf8(preview, code);
+		}
+	}
+	snapshot.signature = hash != 0 ? hash : 1;
+	snapshot.preview   = std::move(preview);
+	return snapshot;
+}
+
+const ScenePictureArt* building_art_for_signature(const uint64_t signature)
+{
+	if (signature == 0) {
+		return nullptr;
+	}
+	for (const auto& binding : building_text_bindings) {
+		if (binding.signature == signature) {
+			return find_scene_interior_art(binding.scene_name);
+		}
+	}
+	return nullptr;
+}
+
+void learn_building_text_binding(const uint64_t signature,
+                                 const std::string& scene_name,
+                                 const std::string& preview)
+{
+	if (signature == 0 || scene_name.empty()) {
+		return;
+	}
+	for (auto& binding : building_text_bindings) {
+		if (binding.signature == signature) {
+			binding.scene_name = scene_name;
+			return;
+		}
+	}
+	if (building_text_bindings.size() >= BuildingTextMaxBindings) {
+		return;
+	}
+	building_text_bindings.push_back({signature, scene_name});
+	LOG_MSG("SEA2HD: building text -> %s (sig %016llx, text: %s)",
+	        scene_name.c_str(), static_cast<unsigned long long>(signature),
+	        preview.c_str());
+}
+
 void draw_scene_interior_pictures(const uint32_t* source,
                                   const int source_width,
                                   uint32_t* destination,
@@ -11588,6 +12007,7 @@ void draw_scene_interior_pictures(const uint32_t* source,
 	        // 也要继续按港口子状态绘制内景，不能因为识别期结束就停掉。
 	        scene_in_building;
 	if (!port_context) {
+		building_locked_interior = {};
 		return;
 	}
 	// 进入建筑一定跟着一次黑屏，所以只有识别期、以及港口确认后的 30 帧里
@@ -11605,13 +12025,50 @@ void draw_scene_interior_pictures(const uint32_t* source,
 	if (!scene_in_building && !entry_window && !steady_retry) {
 		return;
 	}
-	for (const auto& art : scene_pictures) {
-		if (!art.masked && art.folder == "SCENES") {
+	// 建筑内景已锁定：它固定在 (104,56) 且直到下次黑屏换场景都不会改变，
+	// 直接按锁定结果贴高清，不再识别/遍历任何 SCENES 图。
+	if (building_locked_interior.art != nullptr) {
+		draw_scene_picture_cached(source, source_width, destination,
+		                          destination_stride);
+		building_last_interior_art = building_locked_interior.art;
+		scene_in_building          = true;
+		interior_miss_frames       = 0;
+		if (!scene_probe_pending && building_probe_frames > 0) {
+			--building_probe_frames;
+		}
+		return;
+	}
+	const auto text = building_text_snapshot();
+	// 1) 映射表命中，或仍在建筑内时先用上次命中的那张图核对；
+	// 2) 只有查不到/核对失败才回退遍历全部 SCENES 图作兜底。
+	const ScenePictureArt* preferred = nullptr;
+	if (text.signature != 0) {
+		preferred = building_art_for_signature(text.signature);
+	}
+	if (preferred == nullptr && scene_in_building) {
+		preferred = building_last_interior_art;
+	}
+	if (preferred != nullptr && !preferred->masked &&
+	    preferred->folder == "SCENES") {
+		draw_scene_picture(*preferred, source, source_width, destination,
+		                   destination_stride);
+	}
+	if (scene_picture_art == nullptr) {
+		for (const auto& art : scene_pictures) {
+			if (&art == preferred || art.masked || art.folder != "SCENES") {
+				continue;
+			}
 			draw_scene_picture(art, source, source_width, destination,
 			                   destination_stride);
+			if (scene_picture_art != nullptr) {
+				break;
+			}
 		}
 	}
 	if (scene_picture_art != nullptr) {
+		building_last_interior_art = scene_picture_art;
+		learn_building_text_binding(text.signature, scene_picture_art->name,
+		                            text.preview);
 		scene_in_building    = true;
 		interior_miss_frames = 0;
 	} else if (scene_in_building) {
@@ -11625,6 +12082,7 @@ void draw_scene_interior_pictures(const uint32_t* source,
 		// 重新命中的机会，避免一次遮挡/重绘就让建筑内景永久失效。
 		if (interior_miss_frames >= 3) {
 			scene_in_building     = false;
+			building_locked_interior = {};
 			interior_miss_frames  = 0;
 			building_probe_frames = SceneBuildingEnterFrames;
 			// 离开建筑：丢掉建筑内的窗口记录即可让港口底图当帧恢复高清。
@@ -11642,11 +12100,11 @@ void draw_scene_interior_pictures(const uint32_t* source,
 }
 
 // ---------------------------------------------------------------
-// GRAPH 管线：游戏直接贴出来的整块位图窗口（价格输入的计算器等）。
+// GRAPH 管线：游戏直接贴出来的整块位图窗口（建筑内价格计算器、事件插画等）。
 //
-// 与内景（SCENES）不同，这类图没有固定落点，同一张图可能在画面不同位置
-// 出现，所以识别分两步：先用上一次命中的位置原地核对；对不上才在整屏范围
-// 按 2 像素步长搜索，搜索时先比较 16 个锚点做快速排除，再逐像素确认。
+// 这些图只在建筑内出现，位置固定：命中一次后记住落点，之后每帧只在该落点
+// 原地用 16 个锚点 + 整图一致率核对，不再整屏搜索。首次遇到（还没记住落点）
+// 时才用粗到精搜索兜底：步长 4 粗扫挑候选，再在候选 ±3 内步长 1 精修。
 //
 // 目录约定：
 //   assets/original/GRAPH/<名字>.png   游戏原始分辨率的基准图（尺寸即图片尺寸）
@@ -11658,11 +12116,38 @@ constexpr int GraphMatchTolerance  = 8;   // 单通道允许偏差
 // 不同，真正的判据是 16 个锚点全部命中。
 constexpr int GraphMatchMinPercent = 60;  // 整图逐像素一致率下限
 constexpr int GraphAnchorMin       = 10;  // 16 个锚点至少要命中几个
-constexpr int GraphSearchStep      = 1;   // 落点可能不在偶数列上
-constexpr int GraphSearchInterval  = 4;   // 未命中时每 4 次绘制调用搜一次
-// 整屏盲搜的固定节拍（约 0.35 秒一次）。真正的触发点是窗口集合变化，见下。
-constexpr int GraphIdleSearchInterval = 24;
-constexpr int GraphLogInterval     = 60;  // 诊断日志的节流间隔
+// 位置固定的位图窗口（计算器、事件插画等）：命中一次后记住落点，之后只在
+// 该落点原地核对，不再做整屏搜索。首次遇到（尚未记住落点）才用粗到精搜索
+// 兜底：步长 8 用 5x5 块均色粗扫挑候选，再在候选 ±7 内步长 1 精修并整图确认。
+constexpr int GraphCoarseStep        = 8;
+constexpr int GraphCoarsePatchRadius = 2;    // 粗扫色块半径：5x5 均值
+constexpr int GraphCoarseTolerance   = 120;  // 三通道均值绝对差之和上限
+constexpr int GraphCoarseCandidates  = 48;   // 每张图保留的候选位置数
+// 兜底盲搜的固定节拍（约 1 秒一次）。真正的触发点是窗口集合变化/进入建筑。
+constexpr int GraphIdleSearchInterval = 120;
+constexpr int GraphSearchMinGap       = 8;  // 两次兜底搜索至少间隔的合成帧数
+
+struct GraphAnchorPoint {
+	int x = 0;
+	int y = 0;
+	// 参考图锚点周围 5x5 块相对参考图左上角的裁剪范围与控制点平均色。
+	int x0 = 0;
+	int y0 = 0;
+	int x1 = 0;
+	int y1 = 0;
+	std::array<int, 3> average = {};
+};
+
+// 实测确认的固定落点表；留空时由首次命中自动学习并打日志，之后运行期间
+// 一直沿用学到的落点，也可以把日志里的坐标填到这里固定下来。
+struct GraphFixedSlot {
+	const char* name;
+	int x;
+	int y;
+};
+constexpr GraphFixedSlot GraphFixedSlots[] = {
+        {"", -1, -1},
+};
 
 struct GraphArt {
 	std::string name   = {};
@@ -11670,19 +12155,69 @@ struct GraphArt {
 	int height         = 0;
 	std::vector<uint32_t> low  = {};
 	std::vector<uint32_t> high = {};  // 4x，0xAARRGGBB
-	// 上一次命中的左上角（VGA 帧坐标），-1 表示尚未命中。
+	// 16 个锚点在参考图内的偏移，加载时算一次，搜索/核对着不再重复乘除。
+	std::array<GraphAnchorPoint, 16> anchors = {};
+	// 已知落点（VGA 帧坐标），-1 表示尚未命中/学习过。命中后长期保留，
+	// 即使这张图暂时不在画面上，下次也在同一位置核对。
 	int x = -1;
 	int y = -1;
+	// 本帧是否在画面上核实到这张图（plan_layer_claims 只对上一帧核实到的
+	// 占位核对，避免每帧把所有已学习图都整图比一遍）。
+	bool matched = false;
 };
+
+// 建筑内计算器（graph-001）只在建筑内出现；其余 GRAPH 图是事件插画，允许在
+// 航海 / 战斗等场景出现。
+bool graph_art_is_building_only(const GraphArt& art)
+{
+	return art.name.rfind("graph-001-", 0) == 0;
+}
+
+void build_graph_anchors(GraphArt& art)
+{
+	for (int gy = 0; gy < 4; ++gy) {
+		for (int gx = 0; gx < 4; ++gx) {
+			GraphAnchorPoint anchor = {};
+			anchor.x = art.width * (gx * 2 + 1) / 8;
+			anchor.y = art.height * (gy * 2 + 1) / 8;
+			const int x0 = std::max(0, anchor.x - GraphCoarsePatchRadius);
+			const int x1 = std::min(art.width, anchor.x + GraphCoarsePatchRadius + 1);
+			const int y0 = std::max(0, anchor.y - GraphCoarsePatchRadius);
+			const int y1 = std::min(art.height, anchor.y + GraphCoarsePatchRadius + 1);
+			anchor.x0 = x0;
+			anchor.y0 = y0;
+			anchor.x1 = x1;
+			anchor.y1 = y1;
+			const int area = std::max(1, (x1 - x0) * (y1 - y0));
+			std::array<int, 3> sum = {};
+			for (int y = y0; y < y1; ++y) {
+				const auto* row =
+				        art.low.data() + static_cast<size_t>(y) * art.width;
+				for (int x = x0; x < x1; ++x) {
+					for (auto c = 0; c < 3; ++c) {
+						sum[c] += static_cast<int>((row[x] >> (c * 8)) & 0xff);
+					}
+				}
+			}
+			for (auto c = 0; c < 3; ++c) {
+				anchor.average[c] = sum[c] / area;
+			}
+			art.anchors[static_cast<size_t>(gy * 4 + gx)] = anchor;
+		}
+	}
+}
 
 std::vector<GraphArt> graph_arts = {};
 bool graph_arts_attempted        = false;
 // 独立的搜索节拍：合成帧号在静态画面上可能长期不动，不能拿它当计时。
 int graph_search_tick            = 0;
+int graph_last_search_tick       = -1000000;
 // 上一次搜索时的窗口集合签名：窗口进出（菜单 / 计算器这类位图窗口最可能
-// 随它出现）会立刻触发一次搜索，其余时间只按盲搜节拍兜底。
+// 随它出现）会立刻触发一次搜索，其余时间只按兜底节拍。
 uint64_t graph_search_signature  = 0;
 bool graph_search_signature_valid = false;
+// 未定位的事件插画按轮转每次只搜一张，避免建筑内每轮把 14 张图全部扫一遍。
+int graph_unlocated_cursor = 0;
 
 void reset_graph_arts()
 {
@@ -11746,6 +12281,14 @@ void preload_graph_arts()
 		if (!load_shop_png(low_path, width, height, art.low)) {
 			continue;
 		}
+		build_graph_anchors(art);
+		for (const auto& slot : GraphFixedSlots) {
+			if (slot.x >= 0 && slot.y >= 0 && art.name == slot.name) {
+				art.x = slot.x;
+				art.y = slot.y;
+				break;
+			}
+		}
 		const auto high_path = (assets_root / "GRAPH" / name).string();
 		if (std::filesystem::is_regular_file(high_path)) {
 			if (!load_picture_png_rgba(high_path, width * HdScale,
@@ -11780,20 +12323,210 @@ int graph_anchor_hits(const GraphArt& art, const uint32_t* source,
                       const int source_width, const int ox, const int oy)
 {
 	int hits = 0;
-	for (int gy = 0; gy < 4; ++gy) {
-		for (int gx = 0; gx < 4; ++gx) {
-			const int rx = art.width * (gx * 2 + 1) / 8;
-			const int ry = art.height * (gy * 2 + 1) / 8;
-			const auto* srow =
-			        source + static_cast<size_t>(oy + ry) * source_width + ox;
-			if (graph_pixel_close(
-			            srow[rx],
-			            art.low[static_cast<size_t>(ry) * art.width + rx])) {
-				++hits;
-			}
+	for (int i = 0; i < 16; ++i) {
+		const int rx = art.anchors[i].x;
+		const int ry = art.anchors[i].y;
+		const auto* srow =
+		        source + static_cast<size_t>(oy + ry) * source_width + ox;
+		if (graph_pixel_close(
+		            srow[rx],
+		            art.low[static_cast<size_t>(ry) * art.width + rx])) {
+			++hits;
 		}
 	}
 	return hits;
+}
+
+// 整帧三通道积分图：粗扫时用来 O(1) 取任意 5x5 块平均色。一轮搜索只建一次。
+struct GraphBlurFrame {
+	int width = 0;
+	int height = 0;
+	std::array<std::vector<int>, 3> integral = {};
+};
+
+void build_graph_blur_frame(const uint32_t* source, const int width,
+                            const int height, GraphBlurFrame& blur)
+{
+	blur.width  = width;
+	blur.height = height;
+	const int stride = width + 1;
+	const size_t size = static_cast<size_t>(stride) * (height + 1);
+	for (auto c = 0; c < 3; ++c) {
+		blur.integral[static_cast<size_t>(c)].assign(size, 0);
+	}
+	for (int y = 0; y < height; ++y) {
+		const auto* row = source + static_cast<size_t>(y) * width;
+		std::array<int, 3> row_sum = {};
+		for (int x = 0; x < width; ++x) {
+			const uint32_t pixel = row[x];
+			for (auto c = 0; c < 3; ++c) {
+				row_sum[static_cast<size_t>(c)] +=
+				        static_cast<int>((pixel >> (c * 8)) & 0xff);
+				blur.integral[static_cast<size_t>(c)]
+				             [static_cast<size_t>(y + 1) * stride + (x + 1)] =
+				        blur.integral[static_cast<size_t>(c)]
+				                     [static_cast<size_t>(y) * stride + (x + 1)] +
+				        row_sum[static_cast<size_t>(c)];
+			}
+		}
+	}
+}
+
+int graph_blur_average(const GraphBlurFrame& blur, const int x0, const int y0,
+                       const int x1, const int y1, const int channel)
+{
+	const int stride = blur.width + 1;
+	const auto& ii   = blur.integral[static_cast<size_t>(channel)];
+	const int sum =
+	        ii[static_cast<size_t>(y1) * stride + x1] -
+	        ii[static_cast<size_t>(y0) * stride + x1] -
+	        ii[static_cast<size_t>(y1) * stride + x0] +
+	        ii[static_cast<size_t>(y0) * stride + x0];
+	return sum / ((x1 - x0) * (y1 - y0));
+}
+
+// 粗扫专用：比较 16 个锚点周围 5x5 块平均色，对细节插画偏移几个像素也不敏感。
+int graph_anchor_score_coarse(const GraphArt& art, const GraphBlurFrame& blur,
+                              const int ox, const int oy)
+{
+	int score = 0;
+	for (int i = 0; i < 16; ++i) {
+		const auto& anchor = art.anchors[static_cast<size_t>(i)];
+		int diff = 0;
+		for (auto c = 0; c < 3; ++c) {
+			const int frame_avg = graph_blur_average(
+			        blur, ox + anchor.x0, oy + anchor.y0,
+			        ox + anchor.x1, oy + anchor.y1, static_cast<int>(c));
+			diff += std::abs(frame_avg -
+			                 anchor.average[static_cast<size_t>(c)]);
+		}
+		if (diff <= GraphCoarseTolerance) {
+			++score;
+		}
+	}
+	return score;
+}
+
+int graph_match_percent(const GraphArt& art, const uint32_t* source,
+                        const int source_width, const int ox, const int oy);
+
+// 还没有固定落点时用一次粗到精搜索找位置：步长 8 用块均色粗扫保留得分最高
+// 的若干候选，再在每个候选 ±7 内步长 1 精修并用整图一致率确认。
+// 找到后更新 art.x/art.y，后续帧只在该位置原地核对。
+bool graph_locate_art(GraphArt& art, const uint32_t* source,
+                      const int source_width, const GraphBlurFrame& blur,
+                      const int min_x = 0, const int min_y = 0)
+{
+	const int max_x = VgaWidth - art.width;
+	const int max_y = VgaHeight - art.height;
+	if (max_x < min_x || max_y < min_y) {
+		return false;
+	}
+	struct Candidate {
+		int score = 0;
+		int x     = 0;
+		int y     = 0;
+	};
+	std::array<Candidate, GraphCoarseCandidates> candidates = {};
+	int candidate_count = 0;
+	int worst_index     = 0;
+	for (int oy = min_y; oy <= max_y; oy += GraphCoarseStep) {
+		for (int ox = min_x; ox <= max_x; ox += GraphCoarseStep) {
+			const int score =
+			        graph_anchor_score_coarse(art, blur, ox, oy);
+			if (candidate_count < GraphCoarseCandidates) {
+				candidates[static_cast<size_t>(candidate_count++)] = {score, ox, oy};
+				if (candidate_count == GraphCoarseCandidates) {
+					worst_index = 0;
+					for (int i = 1; i < candidate_count; ++i) {
+						if (candidates[static_cast<size_t>(i)].score <
+						    candidates[static_cast<size_t>(worst_index)].score) {
+							worst_index = i;
+						}
+					}
+				}
+			} else if (score >
+			           candidates[static_cast<size_t>(worst_index)].score) {
+				candidates[static_cast<size_t>(worst_index)] = {score, ox, oy};
+				worst_index = 0;
+				for (int i = 1; i < candidate_count; ++i) {
+					if (candidates[static_cast<size_t>(i)].score <
+					    candidates[static_cast<size_t>(worst_index)].score) {
+						worst_index = i;
+					}
+				}
+			}
+		}
+	}
+
+	std::sort(candidates.begin(),
+	          candidates.begin() + candidate_count,
+	          [](const Candidate& a, const Candidate& b) {
+		          return a.score > b.score;
+	          });
+
+	// 粗扫候选周围 ±7 精修；多个候选可能覆盖同一位置，用临时标记去重。
+	static std::vector<uint8_t> seen(static_cast<size_t>(VgaWidth) * VgaHeight, 0);
+	std::vector<uint32_t> touched = {};
+	int best_percent = -1;
+	int best_x       = 0;
+	int best_y       = 0;
+	int percent_checks = 0;
+	constexpr int MaxPercentChecks = 128;
+	bool stop_search = false;
+	for (int i = 0; i < candidate_count && !stop_search; ++i) {
+		const int base_x = candidates[static_cast<size_t>(i)].x;
+		const int base_y = candidates[static_cast<size_t>(i)].y;
+		for (int dy = -(GraphCoarseStep - 1); dy < GraphCoarseStep && !stop_search;
+		     ++dy) {
+			const int oy = base_y + dy;
+			if (oy < min_y || oy > max_y) {
+				continue;
+			}
+			for (int dx = -(GraphCoarseStep - 1); dx < GraphCoarseStep; ++dx) {
+				const int ox = base_x + dx;
+				if (ox < min_x || ox > max_x) {
+					continue;
+				}
+				const uint32_t key =
+				        static_cast<uint32_t>(oy) * VgaWidth + ox;
+				if (seen[key] != 0) {
+					continue;
+				}
+				seen[key] = 1;
+				touched.push_back(key);
+				if (graph_anchor_hits(art, source, source_width, ox, oy) !=
+				    16) {
+					continue;
+				}
+				const int percent =
+				        graph_match_percent(art, source, source_width, ox, oy);
+				if (percent >= GraphMatchMinPercent &&
+				    percent > best_percent) {
+					best_percent = percent;
+					best_x       = ox;
+					best_y       = oy;
+					if (percent == 100) {
+						stop_search = true;
+						break;
+					}
+				}
+				if (++percent_checks >= MaxPercentChecks) {
+					stop_search = true;
+					break;
+				}
+			}
+		}
+	}
+	for (const auto key : touched) {
+		seen[key] = 0;
+	}
+	if (best_percent >= GraphMatchMinPercent) {
+		art.x = best_x;
+		art.y = best_y;
+		return true;
+	}
+	return false;
 }
 
 // 参考图左上角落在 (ox, oy) 时，当前画面是否仍是这张图。
@@ -11847,83 +12580,94 @@ void draw_graph_pictures(const uint32_t* source, const int source_width,
 	}
 
 	++graph_search_tick;
-	// 整屏搜索是全程序最贵的一步：每张未命中的图在每个落点都要比较 16 个
-	// 锚点。港口稳态里二十多张图一张都不在屏上，旧代码每 4 帧就把它们统统
-	// 搜一遍。现在只在窗口集合变化（最可能带出这类位图窗口的时机）时立刻
-	// 搜索，其余时间按更长的固定节拍兜底。
+	// 计算器/事件插画位置固定：命中一次后记住落点，每帧只在落点原地核对。
+	// 只有还没学到落点的图才需要兜底搜索，且限制节拍（窗口集合变化立即
+	// 触发，其余按长间隔兜底），不会再出现每 24 帧一次的全屏 1px 扫描。
 	const uint64_t window_signature = window_set_hash();
 	const bool windows_changed = !graph_search_signature_valid ||
 	                             window_signature != graph_search_signature;
-	const bool search_now = windows_changed ||
-	                        (graph_search_tick % GraphIdleSearchInterval) == 0;
+	const bool search_gap_ok =
+	        graph_search_tick - graph_last_search_tick >= GraphSearchMinGap;
+	const bool idle_due =
+	        (graph_search_tick % GraphIdleSearchInterval) == 0;
+	const bool search_now =
+	        (windows_changed && (search_gap_ok || !graph_search_signature_valid)) ||
+	        idle_due;
 	if (search_now) {
+		graph_last_search_tick       = graph_search_tick;
 		graph_search_signature       = window_signature;
 		graph_search_signature_valid = true;
+	}
+
+	// 建筑内计算器（graph-001）固定在右下角：未定位时只在右下象限找。
+	// 其余事件插画每次搜索只轮转尝试一张，不再一轮把 14 张全扫一遍。
+	bool calculator_unlocated = false;
+	if (search_now && scene_in_building) {
+		for (const auto& art : graph_arts) {
+			if (graph_art_is_building_only(art) && art.x < 0) {
+				calculator_unlocated = true;
+				break;
+			}
+		}
+	}
+	const GraphArt* event_focus = nullptr;
+	if (search_now) {
+		const size_t count = graph_arts.size();
+		for (size_t step = 0; step < count; ++step) {
+			const size_t idx =
+			        (static_cast<size_t>(graph_unlocated_cursor) + step) % count;
+			const auto& art = graph_arts[idx];
+			if (art.x >= 0 || graph_art_is_building_only(art)) {
+				continue;
+			}
+			event_focus = &art;
+			graph_unlocated_cursor = static_cast<int>((idx + 1) % count);
+			break;
+		}
+	}
+	// 只有确实有可搜索的图时，才建一次整帧积分图。
+	GraphBlurFrame blur = {};
+	bool blur_ready      = false;
+	if (search_now && (calculator_unlocated || event_focus != nullptr)) {
+		build_graph_blur_frame(source, source_width, VgaHeight, blur);
+		blur_ready = true;
 	}
 
 	// 计算器这类整块位图窗口也整块覆盖绘制，箭头像素同样要让出来。
 	const PointerGuard pointer;
 
 	for (auto& art : graph_arts) {
+		if (graph_art_is_building_only(art) && !scene_in_building) {
+			art.matched = false;
+			continue;
+		}
 		bool matched = false;
+		// 已知落点直接原地核对；落点一直保留，窗口暂时消失也不丢。
 		if (art.x >= 0 && art.y >= 0 && art.x + art.width <= VgaWidth &&
 		    art.y + art.height <= VgaHeight &&
 		    graph_match_percent(art, source, source_width, art.x, art.y) >=
 		            GraphMatchMinPercent) {
 			matched = true;
-		} else {
-			art.x = -1;
-			art.y = -1;
-			// 全屏搜索比较费，未命中时按固定节拍做；命中之后只在该位置
-			// 原地核对，几乎不花时间。
-			if (!search_now) {
-				continue;
-			}
-			const int max_x = VgaWidth - art.width;
-			const int max_y = VgaHeight - art.height;
-			int best_hits   = 0;
-			int best_x      = 0;
-			int best_y      = 0;
-			for (int oy = 0; oy <= max_y; oy += GraphSearchStep) {
-				for (int ox = 0; ox <= max_x; ox += GraphSearchStep) {
-					const auto hits = graph_anchor_hits(art, source,
-					                                    source_width, ox, oy);
-					if (hits > best_hits) {
-						best_hits = hits;
-						best_x    = ox;
-						best_y    = oy;
-						if (best_hits == 16) {
-							break;
-						}
-					}
+		} else if (art.x < 0 && search_now && blur_ready) {
+			// 尚未学到落点：粗-精两段搜索兜底；找到后长期复用该坐标。
+			if (graph_art_is_building_only(art)) {
+				if (scene_in_building) {
+					matched = graph_locate_art(art, source, source_width, blur,
+					                           VgaWidth / 2, VgaHeight / 2);
 				}
-				if (best_hits == 16) {
-					break;
-				}
+			} else if (&art == event_focus) {
+				matched = graph_locate_art(art, source, source_width, blur);
 			}
-			int percent = 0;
-			if (best_hits >= GraphAnchorMin) {
-				percent = graph_match_percent(art, source, source_width,
-				                              best_x, best_y);
-			}
-			// 锚点全中才算认出来；一致率只用来拦住“形状对、内容完全不同”
-			// 的极端情况（例如同一位置画了另一张图）。
-			if (best_hits == 16 && percent >= GraphMatchMinPercent) {
-				art.x   = best_x;
-				art.y   = best_y;
-				matched = true;
-			} else if (best_hits >= 8 &&
-			           graph_search_tick % GraphLogInterval == 0) {
-				// 锚点命中不少但整图对不上：位置大概对了，差异在颜色或
-				// 局部内容（比如计算器显示区里的实时数字）。
+			if (matched) {
+				LOG_MSG("SEA2HD: GRAPH %s located at (%d,%d)",
+				        art.name.c_str(), art.x, art.y);
 			}
 		}
+		art.matched = matched;
 		if (!matched) {
 			continue;
 		}
 		if (graph_covered_by_window(art.x, art.y, art.width, art.height)) {
-			if (graph_search_tick % GraphLogInterval == 0) {
-			}
 			continue;
 		}
 		// 这张图整块覆盖底层面板，先撤掉面板那一遍在它范围内猜出的箭头像素。
@@ -12115,6 +12859,7 @@ void preload_yesno_art()
 		if (!load_shop_png(low_path, width, height, art.low)) {
 			continue;
 		}
+		build_graph_anchors(art);
 		int pink_x = -1;
 		int pink_y = -1;
 		for (int y = 0; y < height && pink_x < 0; ++y) {
@@ -12502,10 +13247,15 @@ void plan_layer_claims(const uint32_t* source, const int source_width)
 	if (source_width != VgaWidth) {
 		return;
 	}
-	if (sea2_scene == Sea2Scene::Port) {
+	// GRAPH 管线：计算器只在建筑内，事件插画在建筑/航海/战斗等场景都会出现。
+	if (scene_gate_allows_graph_pictures()) {
 		preload_graph_arts();
 		for (const auto& art : graph_arts) {
-			if (art.x < 0 || art.y < 0 || art.x + art.width > VgaWidth ||
+			if (graph_art_is_building_only(art) && !scene_in_building) {
+				continue;
+			}
+			if (!art.matched || art.x < 0 || art.y < 0 ||
+			    art.x + art.width > VgaWidth ||
 			    art.y + art.height > VgaHeight) {
 				continue;
 			}
@@ -12559,7 +13309,8 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 	if (scene_gate_detect_phase() || sea2_scene == Sea2Scene::Unknown) {
 		draw_scene_interior_pictures(source, source_width, destination,
 		                             destination_stride);
-	} else if (scene_in_building && sea2_scene != Sea2Scene::Port) {
+	} else if (scene_in_building && sea2_scene != Sea2Scene::Port &&
+	           sea2_scene != Sea2Scene::Gambling) {
 		// 建筑画面没有日期时整屏会被判成 Other。已经确认在建筑内就继续
 		// 绘制内景（港口框此时不在，只有内景高清需要维护）。
 		draw_scene_interior_pictures(source, source_width, destination,
@@ -12571,17 +13322,8 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 			// alpha=0，不会遮住内景。
 			draw_scene_interior_pictures(source, source_width, destination,
 			                             destination_stride);
-			// 码头（港务人员 / 地图，SCENES/graph-012）的菜单重绘方式会
-			// 把港口框体参考弄成"已经含菜单"的画面，随后底层繁体标签就会
-			// 被当作参考内容重新抄回菜单。这个建筑内不叠加港口框体层，
-			// 只保留内景高清和游戏自己绘制的面板；离开后照常恢复港口高清。
-			const bool dock_interior =
-			        scene_picture_art != nullptr &&
-			        scene_picture_art->name == "graph-012";
-			if (!dock_interior) {
-				draw_port_picture(source, source_width, destination,
-				                  destination_stride);
-			}
+			draw_port_picture(source, source_width, destination,
+			                  destination_stride);
 			// 计算器属于第3层，必须画在第2层立绘之后（见 SEA2_HD_Composite），
 			// 不在这里画。
 			break;
@@ -12593,6 +13335,10 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 		case Sea2Scene::NewGame:
 			draw_newgame_picture(source, source_width, destination,
 			                     destination_stride);
+			break;
+		case Sea2Scene::Gambling:
+			draw_gambling_picture(source, source_width, destination,
+			                      destination_stride);
 			break;
 		default: break;
 		}
@@ -12609,6 +13355,14 @@ void draw_scene_pictures(const uint32_t* source, const int source_width,
 		                          scene_in_building;
 		if (building_now != scene_building_reported) {
 			scene_building_reported = building_now;
+			// 进出建筑时让 GRAPH 兜底搜索立即有机会跑一次（已记住落点的图
+			// 仍只做原地核对）。
+			graph_search_signature_valid = false;
+			if (!building_now) {
+				for (auto& art : graph_arts) {
+					art.matched = false;
+				}
+			}
 		}
 	}
 }
@@ -12661,6 +13415,10 @@ Sea2Scene classify_scene()
 	// 主菜单优先用文字判别：它比整屏比对便宜得多，而且不受淡入亮度影响。
 	if (main_menu_text_matches()) {
 		return Sea2Scene::MainMenu;
+	}
+	// 酒馆赌博菜单（二十一点 / 骰子）：菜单文字唯一且刚进场景不被遮挡。
+	if (gambling_text_matches()) {
+		return Sea2Scene::Gambling;
 	}
 	// 建筑内也把日期画在左上角，所以内景不能抢在港口前面判；建筑内只是
 	// 港口的子状态，由 scene_in_building 表示。
@@ -12845,6 +13603,8 @@ void SEA2_HD_TraceKaoEntry(const uint16_t ip)
 // 登记、重新识别，再照常做高清替换。
 void drop_scene_text_state()
 {
+	// 换场景（黑屏）时建筑内景锁定一并作废，新场景重新识别。
+	building_locked_interior = {};
 	text_cells.clear();
 	ascii_cells.clear();
 	// 上一场景的窗口矩形同样作废：新场景的绘制次序从零重新开始。
@@ -13257,6 +14017,7 @@ int window_extract_write_rects(const uint8_t* planes, const uint32_t* source,
 		int y0;
 		int y1;
 	};
+	const auto& wp = window_profile_active();
 	std::array<Span, 32> open = {};
 	size_t open_count = 0;
 	int extracted     = 0;
@@ -13277,7 +14038,7 @@ int window_extract_write_rects(const uint8_t* planes, const uint32_t* source,
 		const int py1 = span.y1;
 		const int sw  = px1 - px0 + 1;
 		const int sh  = py1 - py0 + 1;
-		if (sw >= WindowMinWidthPx && sh >= WindowMinHeightPx) {
+		if (sw >= wp.min_width && sh >= wp.min_height) {
 			++extracted;
 			window_merge_candidate(px0, py0, px1, py1);
 			return false;
@@ -13292,17 +14053,17 @@ int window_extract_write_rects(const uint8_t* planes, const uint32_t* source,
 	// 当前这行横线若能与之前记下的某条横线配成上下边框，就补出一个矩形候选。
 	const auto try_hollow_border = [&](const Span& run) -> bool {
 		const int rw = run.x1 - run.x0 + 1;
-		if (rw * 8 < WindowMinWidthPx) {
+		if (rw * 8 < wp.min_width) {
 			return false;
 		}
 		for (size_t i = 0; i < border_span_count; ++i) {
 			const auto& top = border_spans[i];
 			const int tw    = top.x1 - top.x0 + 1;
-			if (tw * 8 < WindowMinWidthPx) {
+			if (tw * 8 < wp.min_width) {
 				continue;
 			}
 			const int gap = run.y0 - top.y1;
-			if (gap < WindowMinHeightPx || gap > 420) {
+			if (gap < wp.min_height || gap > 420) {
 				continue;
 			}
 			if (std::abs(rw - tw) > WindowSpanWidthSlackBytes) {
@@ -13490,13 +14251,13 @@ int window_extract_write_rects(const uint8_t* planes, const uint32_t* source,
 			const int px0   = left.col * 8;
 			const int px1   = (right.col + 1) * 8 - 1;
 			const int width = px1 - px0 + 1;
-			if (width < WindowMinWidthPx) {
+			if (width < wp.min_width) {
 				continue;
 			}
 			const int top    = std::max(left.row0, right.row0);
 			const int bottom = std::min(left.row1, right.row1);
 			const int height = bottom - top + 1;
-			if (height < WindowMinHeightPx) {
+			if (height < wp.min_height) {
 				continue;
 			}
 			// 两条竖边高度要基本一致，否则多半是两段无关的图。
@@ -13643,6 +14404,7 @@ bool window_shape_matches_reference(const WindowCandidate& candidate,
                                     const int source_width,
                                     const int source_height)
 {
+	const auto& wp    = window_profile_active();
 	const int x_begin = std::max(candidate.x0, 0);
 	const int y_begin = std::max(candidate.y0, 0);
 	const int x_end   = std::min(candidate.x1 + 1, source_width - 1);
@@ -13734,8 +14496,244 @@ bool window_shape_matches_reference(const WindowCandidate& candidate,
 	// 宽扁矩形的形状分更容易被装饰纹理凑出来，门槛相应提高。
 	const int width = candidate.x1 - candidate.x0 + 1;
 	const int iou_min =
-	        width > 260 ? WindowShapeIouMinPercent + 7 : WindowShapeIouMinPercent;
+	        width > 260 ? wp.shape_iou_min_percent + wp.shape_iou_wide_extra
+	                    : wp.shape_iou_min_percent;
 	return iou >= iou_min;
+}
+
+// 形状结构像素：半径 2 内出现不同颜色（雕刻纹约 2px 交替，纸面/纯色块没有）。
+// 只比较"是否相等"，不依赖绝对 RGB，淡入淡出不会改变结果。
+static bool source_shape_structured(const uint32_t* source,
+                                    const int source_width,
+                                    const int source_height, const int x,
+                                    const int y)
+{
+	const auto color_at = [&](const int px, const int py) -> uint32_t {
+		return source[static_cast<size_t>(py) * source_width + px] & 0x00ffffffu;
+	};
+	const uint32_t c = color_at(x, y);
+	// 雕刻边框是 1~3px 细条纹，逐像素只在 1~3 像素内看是否有异色。
+	// 取到 4 会把文字周围 4px 都染成"结构"，导致面板文字块冒充边框。
+	const int offsets[3] = {1, 2, 3};
+	for (int k = 0; k < 3; ++k) {
+		const int d = offsets[k];
+		if (x + d < source_width && color_at(x + d, y) != c) {
+			return true;
+		}
+		if (x >= d && color_at(x - d, y) != c) {
+			return true;
+		}
+		if (y + d < source_height && color_at(x, y + d) != c) {
+			return true;
+		}
+		if (y >= d && color_at(x, y - d) != c) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool style_paper_like(const uint32_t c);
+
+// 窗口四周必须被连续雕刻边框（形状结构像素）完整包住。按四条边逐位置检查
+// 整条边是否都有边框结构（不是统计内部像素比例）：缺边/只有零散文字笔画的
+// 面板碎片一定过不了，而真实菜单四边雕刻纹完整连续。
+static bool window_border_shape_ok(const uint32_t* source,
+                                   const int source_width,
+                                   const int source_height, const int rx,
+                                   const int ry, const int rw, const int rh,
+                                   const int band, const int side_min_percent)
+{
+	const int x0 = std::max(0, rx);
+	const int y0 = std::max(0, ry);
+	const int x1 = std::min(source_width, rx + rw);
+	const int y1 = std::min(source_height, ry + rh);
+	const int w  = x1 - x0;
+	const int h  = y1 - y0;
+	if (w <= 0 || h <= 0 || band <= 0) {
+		return false;
+	}
+	const int depth = std::min(band, std::min(w, h));
+	int side_pixels[4] = {};
+	int side_struct_px[4] = {};
+	int side_pos_struct[4] = {};
+	const int side_len[4] = {w, w, h, h};
+	for (int y = y0; y < y1; ++y) {
+		for (int x = x0; x < x1; ++x) {
+			const bool in_top    = y < y0 + depth;
+			const bool in_bottom = y >= y1 - depth;
+			const bool in_left   = x < x0 + depth;
+			const bool in_right  = x >= x1 - depth;
+			if (!in_top && !in_bottom && !in_left && !in_right) {
+				continue;
+			}
+			const bool st = source_shape_structured(
+			        source, source_width, source_height, x, y);
+			const int sides[4] = {in_top ? 0 : -1, in_bottom ? 1 : -1,
+			                      in_left ? 2 : -1, in_right ? 3 : -1};
+			for (int k = 0; k < 4; ++k) {
+				if (sides[k] < 0) {
+					continue;
+				}
+				++side_pixels[sides[k]];
+				if (st) {
+					++side_struct_px[sides[k]];
+				}
+			}
+		}
+	}
+	for (int x = x0; x < x1; ++x) {
+		for (int y = y0; y < y0 + depth; ++y) {
+			if (source_shape_structured(source, source_width, source_height,
+			                            x, y)) {
+				++side_pos_struct[0];
+				break;
+			}
+		}
+		for (int y = y1 - depth; y < y1; ++y) {
+			if (source_shape_structured(source, source_width, source_height,
+			                            x, y)) {
+				++side_pos_struct[1];
+				break;
+			}
+		}
+	}
+	for (int y = y0; y < y1; ++y) {
+		for (int x = x0; x < x0 + depth; ++x) {
+			if (source_shape_structured(source, source_width, source_height,
+			                            x, y)) {
+				++side_pos_struct[2];
+				break;
+			}
+		}
+		for (int x = x1 - depth; x < x1; ++x) {
+			if (source_shape_structured(source, source_width, source_height,
+			                            x, y)) {
+				++side_pos_struct[3];
+				break;
+			}
+		}
+	}
+	for (int k = 0; k < 4; ++k) {
+		// 真边框：该边整条带内几乎每个像素都有细纹理，且每个位置都被纹理覆盖；
+		// 面板文字/纯色块即使有零散笔画，也达不到高像素占比。
+		if (side_pixels[k] == 0 ||
+		    side_struct_px[k] * 100 < side_pixels[k] * side_min_percent) {
+			return false;
+		}
+		if (side_pos_struct[k] * 100 < side_len[k] * side_min_percent) {
+			return false;
+		}
+	}
+	// 结构像素密度高只说明“这块很花”，面板里的文字/图画同样满足。真正
+	// 的雕刻边框每条边都是贯穿整条边的实心细条纹带：带内至少有两条线
+	// 各自以单一主色占 ≥60%、相邻同色 ≥45%，且这些线的主色不止一种
+	// （黑/橙/青/棕等多色条纹）。面板碎片、局部纸面、被文字围住的空白块
+	// 拿不出这样的多色实心条纹带，借此把建筑内二层界面频繁重画的右侧
+	// 面板区域与真正的弹出窗口区分开。
+	const auto stripe_line_dom = [&](const uint32_t* p, const int step,
+	                                 const int len, uint32_t* dom_out) -> bool {
+		if (len < 2) {
+			return false;
+		}
+		uint32_t colors[8] = {};
+		int counts[8]      = {};
+		int n              = 0;
+		int solid          = 0;
+		uint32_t prev      = 0;
+		for (int i = 0; i < len; ++i) {
+			const uint32_t c = p[static_cast<size_t>(i) * step] & 0x00ffffffu;
+			if (i > 0 && c == prev) {
+				++solid;
+			}
+			prev = c;
+			int k = 0;
+			for (; k < n; ++k) {
+				if (colors[k] == c) {
+					++counts[k];
+					break;
+				}
+			}
+			if (k == n && n < 8) {
+				colors[n] = c;
+				counts[n] = 1;
+				++n;
+			}
+		}
+		int best     = 0;
+		uint32_t dom = 0;
+		for (int k = 0; k < n; ++k) {
+			if (counts[k] > best) {
+				best = counts[k];
+				dom  = colors[k];
+			}
+		}
+		if (best * 100 < len * 60 || solid * 100 < (len - 1) * 45 ||
+		    style_paper_like(dom)) {
+			return false;
+		}
+		*dom_out = dom;
+		return true;
+	};
+	const auto side_has_stripes = [&](const int side_index) -> bool {
+		const bool horizontal = side_index < 2;
+		const bool low_side   = (side_index == 0 || side_index == 2);
+		uint32_t doms[8]      = {};
+		int distinct          = 0;
+		int matching          = 0;
+		if (horizontal) {
+			const int ya = low_side ? y0 : y1 - depth;
+			const int yb = low_side ? y0 + depth : y1;
+			for (int y = ya; y < yb; ++y) {
+				const uint32_t* p =
+				        source + static_cast<size_t>(y) * source_width + x0;
+				uint32_t dom = 0;
+				if (!stripe_line_dom(p, 1, w, &dom)) {
+					continue;
+				}
+				++matching;
+				bool seen = false;
+				for (int d = 0; d < distinct; ++d) {
+					if (doms[d] == dom) {
+						seen = true;
+						break;
+					}
+				}
+				if (!seen && distinct < 8) {
+					doms[distinct++] = dom;
+				}
+			}
+		} else {
+			const int xa = low_side ? x0 : x1 - depth;
+			const int xb = low_side ? x0 + depth : x1;
+			for (int x = xa; x < xb; ++x) {
+				const uint32_t* p =
+				        source + static_cast<size_t>(y0) * source_width + x;
+				uint32_t dom = 0;
+				if (!stripe_line_dom(p, source_width, h, &dom)) {
+					continue;
+				}
+				++matching;
+				bool seen = false;
+				for (int d = 0; d < distinct; ++d) {
+					if (doms[d] == dom) {
+						seen = true;
+						break;
+					}
+				}
+				if (!seen && distinct < 8) {
+					doms[distinct++] = dom;
+				}
+			}
+		}
+		return matching >= 2 && distinct >= 2;
+	};
+	for (int k = 0; k < 4; ++k) {
+		if (!side_has_stripes(k)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
@@ -13747,6 +14745,14 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	int y = candidate.y0;
 	int width  = candidate.x1 - candidate.x0 + 1;
 	int height = candidate.y1 - candidate.y0 + 1;
+	const auto& wp = window_profile_active();
+	// 场景淡入淡出/场景探测期间整屏颜色被整体缩放、底图参考可能尚未切换，
+	// 港口右侧面板会暂时看起来像空白带框窗口；建筑内候选等进入稳定 Port
+	// 场景且淡入结束后再验收。
+	if (wp.border_ring_side_min_percent > 0 &&
+	    (screen_fading || sea2_scene != Sea2Scene::Port)) {
+		return WindowAccept::Retry;
+	}
 	// 写追踪只能按 8 像素 planar 格子切矩形，且要求整字节四平面都写过：真窗口
 	// 的边落在格子中间时（实测是/否框 x=302），抽出的候选左边会推到格子边界
 	// 304，资料框动画期分批写入还会丢掉顶部两行（302,286 -> 304,288 144x54）。
@@ -13766,7 +14772,7 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 			height = ah;
 		}
 	}
-	// 事件提问框 / 是-否框这类小面板低于 WindowMinAreaPx，但确实是窗口。
+	// 事件提问框 / 是-否框这类小面板低于通用最小面积，但确实是窗口。
 	// 只有白名单里实测过的精确尺寸才豁免，见 WindowSmallPanelSizes 定义处。
 	const bool small_panel = std::any_of(
 	        std::begin(WindowSmallPanelSizes),
@@ -13774,9 +14780,14 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	        [width, height](const std::pair<int, int>& size) {
 	        return width == size.first && height == size.second;
 	        });
-	if (!small_panel &&
-	    (width < WindowMinWidthPx || height < WindowMinHeightPx ||
-	     width * height < WindowMinAreaPx)) {
+	// 建筑内菜单框（码头主菜单约 75x97、事务所菜单等）常小于通用最小面积；
+	// 是否放宽由当前场景 profile 决定，识别流程不再自己判断 scene_in_building。
+	const bool small_area_panel =
+	        wp.allow_small_area && width >= wp.min_width &&
+	        height >= wp.min_height;
+	if (!small_panel && !small_area_panel &&
+	    (width < wp.min_width || height < wp.min_height ||
+	     width * height < wp.min_area)) {
 		// 候选可能还会在后续写入里继续长大，先给它重试机会。
 		return WindowAccept::Retry;
 	}
@@ -13805,9 +14816,9 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	}
 	// 建筑内从主画面左缘开始的整幅横向重绘不是对话框。写追踪在内景
 	// 逐带上色时会登记出 504x89、472x52、384x320 等长条；它们会伸进
-	// 右侧面板，使旅馆主界面跟着退回原图。真正的右侧菜单不会从 x=96
-	// 开始，也不会横跨整个内容区。
-	if (scene_in_building && x <= 96 && width >= 384) {
+	// 右侧面板，使旅馆主界面跟着退回原图。阈值由场景 profile 给出。
+	if (wp.reject_left_wide_x_max > 0 && x <= wp.reject_left_wide_x_max &&
+	    width >= wp.reject_left_wide_min_width) {
 		return WindowAccept::Reject;
 	}
 	// 判定"整屏框体重绘"必须真的贴满内容区：左右只留几像素，上下允许
@@ -13870,16 +14881,17 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 	// ring 统计的是"与纸色不同"的像素；没有纸色（黑色）时任何彩色像素都算
 	// 边框，证据完全退化。无纸色即无ring证据。
 	const bool strong_ring =
-	        paper != 0 && ring_percent >= WindowRingMinPercent &&
-	        weakest_side >= WindowRingSideMinPercent &&
-	        paper_percent >= WindowRingOnlyPaperMinPercent;
+	        paper != 0 && ring_percent >= wp.ring_min_percent &&
+	        weakest_side >= wp.ring_side_min_percent &&
+	        paper_percent >= wp.ring_only_paper_min_percent;
 	// 纸色占比高只说明这是一块均匀色，不能单独当窗口：纯天空、海面、
 	// 大块面板的纸色占比都很高。至少要有边框痕迹才放行。
-	const bool solid_paper = paper_percent >= WindowPaperMinPercent &&
-	                         ring_percent >= 20;
+	const bool solid_paper =
+	        paper_percent >= wp.paper_min_percent &&
+	        ring_percent >= wp.solid_paper_ring_min_percent;
 	// 无边框的小面板：ring 证据过不了线，纸色占绝对多数时放行。
 	const bool small_panel_paper =
-	        small_panel && paper_percent >= WindowSmallPanelPaperMinPercent;
+	        small_panel && paper_percent >= wp.small_panel_paper_min_percent;
 	// 宽扁长条和窄高竖条都不是窗口：地平线、装饰边框、卷轴纹常被边框证据
 	// 误认成窗口的四条边。正常窗口最宽的是资料框 242x144、最窄的是 104x128，
 	// 两个方向的宽高比都远小于 5。
@@ -13889,21 +14901,71 @@ WindowAccept window_finalize_candidate(const WindowCandidate& candidate,
 		sea2_trace_event("REJECT aspect %d,%d %dx%d", x, y, width, height);
 		return WindowAccept::Reject;
 	}
-	if (!solid_paper && !strong_ring && !small_panel_paper) {
+	// 放宽面积门的场景（建筑内），小矩形要拿更硬的纸色 + 四边边框证据，
+	// 避免把贴图里的小块纸色误登记成窗口（误登记会留下低清矩形）。
+	const bool small_area_ok =
+	        !small_area_panel ||
+	        (paper_percent >= wp.small_area_paper_min_percent &&
+	         ring_percent >= wp.small_area_ring_min_percent &&
+	         weakest_side >= wp.small_area_side_min_percent);
+	if ((!solid_paper && !strong_ring && !small_panel_paper) ||
+	    !small_area_ok) {
 		// 临时取证（查"浮动面板弃权不生效"后删除）：纸色 / 边框证据差在哪。
 		sea2_trace_event("WINRETRY %d,%d %dx%d paper=%d/%d ring=%d/%d weak=%d/%d small=%d",
-				 x, y, width, height, paper_percent, WindowPaperMinPercent,
-				 ring_percent, WindowRingMinPercent, weakest_side,
-				 WindowRingSideMinPercent, small_panel ? 1 : 0);
+				 x, y, width, height, paper_percent, wp.paper_min_percent,
+				 ring_percent, wp.ring_min_percent, weakest_side,
+				 wp.ring_side_min_percent, small_panel ? 1 : 0);
 		// 纸色 / 边框还没到位：淡入、逐带上色时很常见，换下一帧重试。
 		return WindowAccept::Retry;
 	}
+	// 建筑内窗口必须四边都有完整雕刻边框（只看形状结构，不看颜色）；
+	// 面板碎片 / 被菜单压出的局部纸面会缺边，不是闭合窗口。
+	if (!small_panel && wp.border_ring_side_min_percent > 0 &&
+	    !window_border_shape_ok(source, source_width, source_height, x, y,
+	                            width, height, wp.border_ring_band,
+	                            wp.border_ring_side_min_percent)) {
+		sea2_trace_event("REJECT border %d,%d %dx%d", x, y, width, height);
+		return WindowAccept::Reject;
+	}
+	// 与底图参考逐像素相同的占比过高：这是底图面板自己重画（例如港口右侧
+	// 信息面板被整块当成窗口），不是压在上层的对话框 / 菜单。淡入期间
+	// source 与参考不一致不会命中，等画面稳定后才做此判定。
+	if (!small_panel && wp.base_same_reject_percent > 0 &&
+	    frame_reference_valid.data() != nullptr) {
+		int same = 0;
+		int valid = 0;
+		for (int sy = y; sy < y + height; ++sy) {
+			const auto* src_row =
+			        source + static_cast<size_t>(sy) * source_width;
+			const auto* ref_row =
+			        &frame_reference_low[static_cast<size_t>(sy) * VgaWidth];
+			const auto* valid_row =
+			        &frame_reference_valid[static_cast<size_t>(sy) * VgaWidth];
+			for (int sx = x; sx < x + width; ++sx) {
+				if (valid_row[sx] == 0) {
+					continue;
+				}
+				++valid;
+				if ((src_row[sx] & 0x00ffffffu) ==
+				    (ref_row[sx] & 0x00ffffffu)) {
+					++same;
+				}
+			}
+		}
+		if (valid > 0 &&
+		    same * 100 >= valid * wp.base_same_reject_percent) {
+			sea2_trace_event("REJECT base %d,%d %dx%d same=%d/%d", x, y,
+			                 width, height, same, valid);
+			return WindowAccept::Reject;
+		}
+	}
 	// 临时取证（评估"用内容判据替代尺寸判据"后删除）：放行的候选靠的是哪条
 	// 判据。真窗口应有边框证据（ring / weak 过线），纸面内容带条只有纸色。
-	sea2_trace_event("WINPASS %d,%d %dx%d paper=%d ring=%d weak=%d by=%s%s%s",
+	sea2_trace_event("WINPASS %d,%d %dx%d paper=%d ring=%d weak=%d by=%s%s%s%s",
 			 x, y, width, height, paper_percent, ring_percent, weakest_side,
 			 solid_paper ? "paper" : "", strong_ring ? "+ring" : "",
-			 small_panel_paper ? "+smallpaper" : "");
+			 small_panel_paper ? "+smallpaper" : "",
+			 small_area_panel ? "+smallarea" : "");
 	// 形状匹配（与场景无关，不看颜色）：海水的波光明暗、淡入淡出会整体
 	// 改变颜色，逐像素比色会把底图自身的新一帧误当成新窗口。窗口真正的
 	// 特征是"带来了新的结构"——文字、边框、图标；底图自身的海水、岛屿、
@@ -14012,6 +15074,555 @@ static bool style_frame_like(const uint32_t c)
 	return dark || light;
 }
 
+// 对话框边框颜色不只有船厂那套棕色：码头菜单等用黑/橙雕刻边框
+// （实测 (210,65,0)、(243,162,97)、(0,0,0)）。文字墨色是纯黑/深蓝，
+// 不带暖色饱和，所以用暖色饱和度区分"边框"与"文字间隙"。
+static bool style_dialog_border_like(const uint32_t c)
+{
+	if (style_frame_like(c)) {
+		return true;
+	}
+	const int r = static_cast<int>((c >> 16) & 0xff);
+	const int g = static_cast<int>((c >> 8) & 0xff);
+	const int b = static_cast<int>(c & 0xff);
+	const int mx = std::max(r, std::max(g, b));
+	const int mn = std::min(r, std::min(g, b));
+	return mx - mn >= 50 && r >= g && g >= b && r >= 120;
+}
+
+// 形状化边框窗口检测：直接找四条边闭合的雕刻边框矩形，完全不依赖内部纸面
+// 颜色/是否被菜单高亮条切成几段。先把"±2 邻域内有颜色变化"的像素标成结构
+// 像素（只有相等关系，忽略具体 RGB），横向连续结构带作为上下边框候选，再
+// 配对并检查左右竖边连续覆盖，得到完整外框矩形。
+void detect_shape_frame_dialogs(const uint32_t* source,
+                                const int source_width,
+                                const int source_height)
+{
+	const auto& wp = window_profile_active();
+	if (wp.border_ring_side_min_percent <= 0 || !source ||
+	    source_width <= 0 || source_height <= 0) {
+		return;
+	}
+	const int total = source_width * source_height;
+	static std::vector<uint8_t> str;
+	str.assign(static_cast<size_t>(total), 0);
+	for (int y = 0; y < source_height; ++y) {
+		for (int x = 0; x < source_width; ++x) {
+			if (source_shape_structured(source, source_width, source_height,
+			                            x, y)) {
+				str[static_cast<size_t>(y) * source_width + x] = 1;
+			}
+		}
+	}
+	struct Run {
+		int x0;
+		int x1;
+	};
+	struct HBand {
+		int x0;
+		int x1;
+		int y0;
+		int y1;
+	};
+	std::vector<HBand> bands;
+	bands.reserve(64);
+	std::vector<HBand> active;
+	active.reserve(16);
+	std::array<Run, 32> runs = {};
+	constexpr int MinRunLen = 32;
+	for (int y = 0; y < source_height; ++y) {
+		const uint8_t* row = str.data() + static_cast<size_t>(y) * source_width;
+		size_t run_count   = 0;
+		for (int x = 0; x < source_width;) {
+			if (!row[x]) {
+				++x;
+				continue;
+			}
+			const int start = x;
+			int last        = x;
+			while (x + 1 < source_width) {
+				if (row[x + 1]) {
+					++x;
+					last = x;
+				} else if (x + 2 < source_width && row[x + 2]) {
+					x += 2;
+					last = x;
+				} else {
+					break;
+				}
+			}
+			if (last - start + 1 >= MinRunLen && run_count < runs.size()) {
+				runs[run_count++] = {start, last};
+			}
+			++x;
+		}
+		std::array<bool, 32> run_used = {};
+		std::vector<HBand> next;
+		next.reserve(16);
+		for (const auto& band : active) {
+			if (band.y1 != y - 1) {
+				bands.push_back(band);
+				continue;
+			}
+			bool extended = false;
+			for (size_t j = 0; j < run_count; ++j) {
+				if (run_used[j]) {
+					continue;
+				}
+				const int overlap =
+				        std::min(band.x1, runs[j].x1) -
+				        std::max(band.x0, runs[j].x0) + 1;
+				const int rw = runs[j].x1 - runs[j].x0 + 1;
+				const int bw = band.x1 - band.x0 + 1;
+				if (overlap * 100 >= rw * 70 &&
+				    overlap * 100 >= bw * 70) {
+					run_used[j] = true;
+					HBand b = band;
+					b.x0 = std::min(b.x0, runs[j].x0);
+					b.x1 = std::max(b.x1, runs[j].x1);
+					b.y1 = y;
+					next.push_back(b);
+					extended = true;
+					break;
+				}
+			}
+			if (!extended) {
+				bands.push_back(band);
+			}
+		}
+		for (size_t j = 0; j < run_count; ++j) {
+			if (!run_used[j]) {
+				next.push_back({runs[j].x0, runs[j].x1, y, y});
+			}
+		}
+		active.swap(next);
+	}
+	for (const auto& band : active) {
+		bands.push_back(band);
+	}
+	const auto side_coverage = [&](const int y0, const int y1, const int xa,
+	                               const int xb) -> int {
+		const int rows = y1 - y0 + 1;
+		if (rows <= 0 || xb < xa) {
+			return 0;
+		}
+		int covered = 0;
+		for (int y = y0; y <= y1; ++y) {
+			const uint8_t* row =
+			        str.data() + static_cast<size_t>(y) * source_width;
+			bool any = false;
+			for (int x = std::max(0, xa);
+			     x <= std::min(source_width - 1, xb); ++x) {
+				if (row[x]) {
+					any = true;
+					break;
+				}
+			}
+			if (any) {
+				++covered;
+			}
+		}
+		return covered * 100 / rows;
+	};
+	const int side_min = wp.border_ring_side_min_percent;
+	for (size_t ai = 0; ai < bands.size(); ++ai) {
+		const auto& top = bands[ai];
+		const int th  = top.y1 - top.y0 + 1;
+		if (th < 2 || th > 16) {
+			continue;
+		}
+		for (size_t bi = 0; bi < bands.size(); ++bi) {
+			const auto& bottom = bands[bi];
+			if (bottom.y0 <= top.y1) {
+				continue;
+			}
+			const int bh = bottom.y1 - bottom.y0 + 1;
+			if (bh < 2 || bh > 16) {
+				continue;
+			}
+			const int x0 = std::min(top.x0, bottom.x0);
+			const int x1 = std::max(top.x1, bottom.x1);
+			const int w  = x1 - x0 + 1;
+			const int h  = bottom.y1 - top.y0 + 1;
+			if (w < wp.min_width || h < wp.min_height || w > 360 ||
+			    h > 320) {
+				continue;
+			}
+			if (std::abs(top.x0 - bottom.x0) > 6 ||
+			    std::abs(top.x1 - bottom.x1) > 6) {
+				continue;
+			}
+			const int left_cov = side_coverage(top.y1, bottom.y0, x0,
+			                                   x0 + std::min(7, w / 3));
+			const int right_cov = side_coverage(
+			        top.y1, bottom.y0, x1 - std::min(7, w / 3), x1);
+			if (left_cov < side_min || right_cov < side_min) {
+				continue;
+			}
+			sea2_trace_event("SHAPEFRAME %d,%d %dx%d", x0, top.y0, w, h);
+			window_merge_candidate(x0, top.y0, x1, bottom.y1);
+		}
+	}
+}
+
+// 手工高亮条等窗口内部内容会把纸面切成上下两段，样式/纸面扫描只拿到下半段。
+// 若当前矩形左右两侧仍是连续的雕刻边框竖边，说明窗口在内部被截断，应沿竖边
+// 向上/向下扩展到边框外缘，恢复完整窗口矩形。
+static void expand_candidate_along_border_sides(const uint32_t* source,
+                                                const int source_width,
+                                                const int source_height,
+                                                int& x0, int& y0, int& x1,
+                                                int& y1,
+                                                const uint32_t paper_color)
+{
+	const int in_x0 = x0;
+	const int in_y0 = y0;
+	const int in_x1 = x1;
+	const int in_y1 = y1;
+	const int in_w  = in_x1 - in_x0 + 1;
+	const int in_h  = in_y1 - in_y0 + 1;
+	// 只对窄窗口（建筑菜单）做边框还原；港口右侧面板宽度 135+ 不在范围内。
+	if (in_w < 48 || in_h < 24 || in_w > 108) {
+		return;
+	}
+	// 行/列统计：一条线是否像雕刻边框的实心细条——主色占整条 ≥65%、相邻
+	// 同色比例 ≥50%、且主色不是纸色。面板底纹、正文行、抖动行都达不到。
+	struct LineStats {
+		bool band    = false;
+		uint32_t dom = 0;
+	};
+	const auto line_stats_impl = [&](const uint32_t* line, const int step,
+	                                 const int count) -> LineStats {
+		uint32_t colors[16] = {};
+		int counts[16]      = {};
+		int n               = 0;
+		int solid           = 0;
+		uint32_t prev       = 0;
+		for (int i = 0; i < count; ++i) {
+			const uint32_t c = line[static_cast<size_t>(i) * step] & 0x00ffffffu;
+			if (i > 0 && c == prev) {
+				++solid;
+			}
+			prev = c;
+			int k = 0;
+			for (; k < n; ++k) {
+				if (colors[k] == c) {
+					++counts[k];
+					break;
+				}
+			}
+			if (k == n && n < 16) {
+				colors[n] = c;
+				counts[n] = 1;
+				++n;
+			}
+		}
+		int best     = 0;
+		uint32_t dom = 0;
+		for (int k = 0; k < n; ++k) {
+			if (counts[k] > best) {
+				best = counts[k];
+				dom  = colors[k];
+			}
+		}
+		LineStats st;
+		st.dom  = dom;
+		st.band = count >= 2 && best * 100 >= count * 65 &&
+		          solid * 100 >= (count - 1) * 50 && dom != paper_color;
+		return st;
+	};
+	const auto row_stats = [&](const int y, const int ax0, const int ax1) {
+		const int count = ax1 - ax0 + 1;
+		const uint32_t* line =
+		        source + static_cast<size_t>(y) * source_width + ax0;
+		return line_stats_impl(line, 1, count);
+	};
+	const auto col_stats = [&](const int x, const int ay0, const int ay1) {
+		const int count = ay1 - ay0 + 1;
+		const uint32_t* line =
+		        source + static_cast<size_t>(ay0) * source_width + x;
+		return line_stats_impl(line, source_width, count);
+	};
+	// 不再依赖左右竖边判据做上下扩展：边框外垫着港口面板纹理时该判据会
+	// 一路越界（实测扩到 141..245），选中高亮条/光标动画也会把它打断，
+	// 导致窗口被截短。改为直接在候选上下方一定范围里找"横向边框带"：
+	// 连续 2..14 行实心条纹，且带内主色至少变化一次（真边框由多种颜色
+	// 条纹组成；选中高亮条是十几行同色黑底，长度和颜色都不满足）。
+	struct Band {
+		int a = 0;
+		int b = 0;
+	};
+	const auto frame_line_bands = [&](const int lo_in, const int hi_in,
+	                                  const int fixed_a, const int fixed_b,
+	                                  const bool by_row) {
+		std::vector<Band> bands;
+		const int limit = by_row ? source_height : source_width;
+		const int lo    = std::max(0, lo_in);
+		const int hi    = std::min(limit - 1, hi_in);
+		int start       = -1;
+		uint32_t first_dom = 0;
+		bool multi         = false;
+		const auto flush   = [&](const int end) {
+			if (start >= 0) {
+				const int len = end - start + 1;
+				if (len >= 2 && len <= 14 && multi) {
+					bands.push_back(Band{start, end});
+				}
+			}
+			start = -1;
+		};
+		for (int i = lo; i <= hi; ++i) {
+			const LineStats st =
+			        by_row ? row_stats(i, fixed_a, fixed_b)
+			               : col_stats(i, fixed_a, fixed_b);
+			if (st.band) {
+				if (start < 0) {
+					start     = i;
+					first_dom = st.dom;
+					multi     = false;
+				} else if (st.dom != first_dom) {
+					multi = true;
+				}
+			} else {
+				flush(i - 1);
+			}
+		}
+		flush(hi);
+		return bands;
+	};
+	int new_y0 = in_y0;
+	int new_y1 = in_y1;
+	{
+		const auto top_bands = frame_line_bands(
+		        in_y0 - 44, in_y0 + 10, in_x0, in_x1, true);
+		if (!top_bands.empty()) {
+			new_y0 = top_bands.front().a;
+		}
+		const auto bot_bands = frame_line_bands(
+		        in_y1 - 14, in_y1 + 24, in_x0, in_x1, true);
+		if (!bot_bands.empty()) {
+			new_y1 = bot_bands.back().b;
+		}
+	}
+	if (new_y0 >= new_y1 || new_y1 - new_y0 + 1 < 24) {
+		new_y0 = in_y0;
+		new_y1 = in_y1;
+	}
+	int new_x0 = in_x0;
+	int new_x1 = in_x1;
+	{
+		const auto col_bands = frame_line_bands(
+		        in_x0 - 28, in_x1 + 12, new_y0, new_y1, false);
+		if (!col_bands.empty()) {
+			new_x0 = col_bands.front().a;
+			new_x1 = col_bands.back().b;
+		}
+	}
+	if (new_x0 >= new_x1 || new_x1 - new_x0 + 1 < 48) {
+		new_x0 = in_x0;
+		new_x1 = in_x1;
+	}
+	x0 = new_x0;
+	y0 = new_y0;
+	x1 = new_x1;
+	y1 = new_y1;
+	// 同一组几何每帧重复，只在变化时记录，避免日志刷屏拖慢帧率。
+	static int last_expand[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+	const int cur_expand[8]   = {
+	        in_x0, in_y0, in_x1 - in_x0 + 1, in_y1 - in_y0 + 1,
+	        x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+	bool changed = false;
+	for (int k = 0; k < 8; ++k) {
+		if (last_expand[k] != cur_expand[k]) {
+			changed = true;
+			last_expand[k] = cur_expand[k];
+		}
+	}
+	if (changed) {
+		sea2_trace_event(
+		        "EXPAND in=%d,%d %dx%d out=%d,%d %dx%d", in_x0, in_y0,
+		        in_x1 - in_x0 + 1, in_y1 - in_y0 + 1, x0, y0, x1 - x0 + 1,
+		        y1 - y0 + 1);
+	}
+}
+
+// 形状化窗口检测（不看绝对颜色）：画面中窗口纸面是一块平坦单色连通域，
+// 外圈被雕刻边框完整包住；边框把窗口内纸面与外面同色的面板纸面彻底隔开。
+// 用"像素是否等于右下邻居"求平坦域，再按几何环带是否被结构像素包住来判定，
+// 淡入淡出/调色板轮换只会全局改颜色，不改变这些相等关系。
+void detect_flat_framed_dialogs(const uint32_t* source, const int source_width,
+                                const int source_height)
+{
+	const auto& wp = window_profile_active();
+	const int margin = wp.style_narrow_block_border_margin;
+	if (margin <= 0 || !source || source_width <= 0 || source_height <= 0) {
+		return;
+	}
+	const int total = source_width * source_height;
+	static std::vector<uint8_t> flat;
+	static std::vector<uint8_t> visited;
+	static std::vector<int> queue;
+	flat.assign(static_cast<size_t>(total), 0);
+	visited.assign(static_cast<size_t>(total), 0);
+	queue.resize(static_cast<size_t>(total));
+
+	const auto color_at = [&](const int x, const int y) -> uint32_t {
+		return source[static_cast<size_t>(y) * source_width + x] & 0x00ffffffu;
+	};
+	// 平坦像素：与右、下、右下邻居颜色完全相等（只看相等关系，不看 RGB 值）。
+	for (int y = 0; y + 1 < source_height; ++y) {
+		const auto* line = source + static_cast<size_t>(y) * source_width;
+		const auto* down = line + source_width;
+		for (int x = 0; x + 1 < source_width; ++x) {
+			const uint32_t c = line[x] & 0x00ffffffu;
+			if (c == (line[x + 1] & 0x00ffffffu) &&
+			    c == (down[x] & 0x00ffffffu) &&
+			    c == (down[x + 1] & 0x00ffffffu)) {
+				flat[static_cast<size_t>(y) * source_width + x] = 1;
+			}
+		}
+	}
+
+	// 结构像素：半径 2 内出现不同颜色（雕刻纹呈 2px 左右交替，纸面/纯色块没有）。
+	const auto structured_at = [&](const int x, const int y) -> bool {
+		return source_shape_structured(source, source_width, source_height, x,
+		                               y);
+	};
+
+	for (int start_idx = 0; start_idx < total; ++start_idx) {
+		if (!flat[static_cast<size_t>(start_idx)] ||
+		    visited[static_cast<size_t>(start_idx)]) {
+			continue;
+		}
+		int head = 0;
+		int tail = 0;
+		queue[static_cast<size_t>(tail++)] = start_idx;
+		visited[static_cast<size_t>(start_idx)] = 1;
+		int min_x = source_width;
+		int max_x = -1;
+		int min_y = source_height;
+		int max_y = -1;
+		int area = 0;
+		while (head < tail) {
+			const int pos = queue[static_cast<size_t>(head++)];
+			const int px = pos % source_width;
+			const int py = pos / source_width;
+			++area;
+			min_x = std::min(min_x, px);
+			max_x = std::max(max_x, px);
+			min_y = std::min(min_y, py);
+			max_y = std::max(max_y, py);
+			const int nbr[4] = {
+			        px + 1 < source_width ? pos + 1 : -1,
+			        px > 0 ? pos - 1 : -1,
+			        py + 1 < source_height ? pos + source_width : -1,
+			        py > 0 ? pos - source_width : -1,
+			};
+			for (int k = 0; k < 4; ++k) {
+				const int np = nbr[k];
+				if (np < 0 || !flat[static_cast<size_t>(np)] ||
+				    visited[static_cast<size_t>(np)]) {
+					continue;
+				}
+				visited[static_cast<size_t>(np)] = 1;
+				queue[static_cast<size_t>(tail++)] = np;
+			}
+		}
+		const int inner_w = max_x - min_x + 1;
+		const int inner_h = max_y - min_y + 1;
+		if (inner_w < 32 || inner_h < 24) {
+			continue;
+		}
+		const int fill = area * 100 / (inner_w * inner_h);
+		if (fill < wp.flat_min_fill_percent) {
+			continue;
+		}
+		// 内纸面外扩一圈到雕刻边框外缘；+1 抵消平坦像素在右/下边少算的一列。
+		const int expand = margin + 1;
+		const int ox0 = std::max(0, min_x - expand);
+		const int oy0 = std::max(0, min_y - expand);
+		const int ox1 = std::min(source_width - 1, max_x + expand);
+		const int oy1 = std::min(source_height - 1, max_y + expand);
+		const int outer_w = ox1 - ox0 + 1;
+		const int outer_h = oy1 - oy0 + 1;
+		if (outer_w < wp.min_width || outer_h < wp.min_height ||
+		    outer_w > 360 || outer_h > 320) {
+			continue;
+		}
+		// 窄菜单由样式扫描 + 竖边扩展处理；这里只负责较宽的独立边框窗口，
+		// 避免把被选中高亮条截断的菜单下半段当作独立窗口登记。
+		if (outer_w < 100) {
+			continue;
+		}
+		// 环带形状核验：内纸面四周外圈必须被连续的雕刻纹（结构像素）包住。
+		int side_total[4] = {};
+		int side_struct[4] = {};
+		int ring_total = 0;
+		int ring_struct = 0;
+		for (int y = oy0; y <= oy1; ++y) {
+			for (int x = ox0; x <= ox1; ++x) {
+				if (x >= min_x && x <= max_x && y >= min_y &&
+				    y <= max_y) {
+					continue;
+				}
+				const bool st = structured_at(x, y);
+				++ring_total;
+				if (st) {
+					++ring_struct;
+				}
+				int side = 2;
+				if (y < min_y) {
+					side = 0;
+				} else if (y > max_y) {
+					side = 1;
+				} else if (x < min_x) {
+					side = 2;
+				} else {
+					side = 3;
+				}
+				++side_total[side];
+				if (st) {
+					++side_struct[side];
+				}
+			}
+		}
+		const int ring_pct =
+		        ring_total ? ring_struct * 100 / ring_total : 0;
+		int sides_ok = 0;
+		for (int k = 0; k < 4; ++k) {
+			if (side_total[k] > 0 &&
+			    side_struct[k] * 100 >= side_total[k] * 35) {
+				++sides_ok;
+			}
+		}
+		if (ring_pct < 50 || sides_ok < 3) {
+			continue;
+		}
+		if (wp.border_ring_side_min_percent > 0 &&
+		    !window_border_shape_ok(source, source_width, source_height, ox0,
+		                            oy0, outer_w, outer_h,
+		                            wp.border_ring_band,
+		                            wp.border_ring_side_min_percent)) {
+			static int last_rej_flat[4] = {-1, -1, -1, -1};
+			if (last_rej_flat[0] != ox0 || last_rej_flat[1] != oy0 ||
+			    last_rej_flat[2] != outer_w || last_rej_flat[3] != outer_h) {
+				last_rej_flat[0] = ox0;
+				last_rej_flat[1] = oy0;
+				last_rej_flat[2] = outer_w;
+				last_rej_flat[3] = outer_h;
+				sea2_trace_event("REJECT border %d,%d %dx%d by=flat", ox0,
+				                 oy0, outer_w, outer_h);
+			}
+			continue;
+		}
+		sea2_trace_event(
+		        "FLATBLK inner=%d,%d %dx%d outer=%d,%d %dx%d fill=%d ring=%d sides=%d",
+		        min_x, min_y, inner_w, inner_h, ox0, oy0, outer_w, outer_h,
+		        fill, ring_pct, sides_ok);
+		window_merge_candidate(ox0, oy0, ox1, oy1);
+	}
+}
+
 // 纯画面样式匹配：找大块米黄纸面，外圈验棕框，四条边至少三条成立就登记。
 // 不依赖写追踪，建筑内动画也不会影响它。
 void detect_dialogs_by_style(const uint32_t* source, const int source_width,
@@ -14019,6 +15630,10 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 {
 	if (!source) {
 		return;
+	}
+	const auto& wp = window_profile_active();
+	if (wp.style_narrow_block_border_margin > 0) {
+		detect_flat_framed_dialogs(source, source_width, source_height);
 	}
 	// ---- 结构化颜色判据 ----
 	// 先按 8×8 块求主色与占比。纸面不再限定为某一组米黄 RGB：任何
@@ -14091,6 +15706,11 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		if (style_paper_like(c)) {
 			return true;
 		}
+		// 暖色雕刻边框（橙/棕）不能因为所在 8x8 块均匀、亮度够就被当成纸面，
+		// 否则边框行会产出纸面段，横向/纵向都会跨过边框把两块窗口粘起来。
+		if (style_dialog_border_like(c)) {
+			return false;
+		}
 		const auto& blk = block_at(x, y);
 		return blk.ratio >= 70 && luma(blk.color) >= 120 &&
 		       colour_close(blk.color, c);
@@ -14152,7 +15772,15 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		if (r_right >= 20) {
 			++ok;
 		}
-		if (w < 96 || h < 40) {
+		if (wp.style_narrow_block_max_width > 0 && w >= 40 &&
+		    w < wp.style_narrow_block_max_width && h >= 20) {
+			sea2_trace_event("STYLEBLK %d,%d %dx%d sides=%d/%d/%d/%d ok=%d",
+			                 blk.x0, blk.y0, w, h, r_top, r_bottom, r_left,
+			                 r_right, ok);
+		}
+		// 纸面块的最小尺寸由场景 profile 给出（建筑内小菜单可更窄），
+		// 仍要求至少三条边有边框。
+		if (w < wp.style_min_block_width || h < wp.style_min_block_height) {
 			return;
 		}
 		if (ok < 3) {
@@ -14163,7 +15791,49 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		// 样式扫描不再直接登记：它只说明"这里像纸面"，必须和写追踪 / 帧差
 		// 一样走候选与统一验收，否则一块静态的大色面就能绕过纸色、边框、
 		// 几何全部判据直接变成窗口。
-		window_merge_candidate(blk.x0, blk.y0, blk.x1, blk.y1);
+		int cx0 = blk.x0;
+		int cy0 = blk.y0;
+		int cx1 = blk.x1;
+		int cy1 = blk.y1;
+		// 窄块只覆盖内侧纸面，外圈棕色粗框（实测约 8px）要被一起恢复，
+		// 否则边框一带仍会露出底图面板的高清像素。
+		if (wp.style_narrow_block_border_margin > 0 &&
+		    w < wp.style_narrow_block_max_width) {
+			const int margin = wp.style_narrow_block_border_margin;
+			cx0 = std::max(0, cx0 - margin);
+			cy0 = std::max(0, cy0 - margin);
+			cx1 = std::min(source_width - 1, cx1 + margin);
+			cy1 = std::min(source_height - 1, cy1 + margin);
+		}
+		if (wp.border_ring_side_min_percent > 0) {
+			if (w < wp.style_narrow_block_max_width) {
+				expand_candidate_along_border_sides(
+				        source, source_width, source_height, cx0, cy0, cx1,
+				        cy1, blk.paper);
+			}
+			if (!window_border_shape_ok(source, source_width, source_height,
+			                            cx0, cy0, cx1 - cx0 + 1,
+			                            cy1 - cy0 + 1,
+			                            wp.border_ring_band,
+			                            wp.border_ring_side_min_percent)) {
+				static int last_rej_style[4] = {-1, -1, -1, -1};
+				const int cur_rej_style[4]   = {cx0, cy0, cx1 - cx0 + 1,
+				                                cy1 - cy0 + 1};
+				if (last_rej_style[0] != cur_rej_style[0] ||
+				    last_rej_style[1] != cur_rej_style[1] ||
+				    last_rej_style[2] != cur_rej_style[2] ||
+				    last_rej_style[3] != cur_rej_style[3]) {
+					for (int k = 0; k < 4; ++k) {
+						last_rej_style[k] = cur_rej_style[k];
+					}
+					sea2_trace_event("REJECT border %d,%d %dx%d by=style",
+					                 cx0, cy0, cx1 - cx0 + 1,
+					                 cy1 - cy0 + 1);
+				}
+				return;
+			}
+		}
+		window_merge_candidate(cx0, cy0, cx1, cy1);
 	};
 
 	std::array<Block, 16> open = {};
@@ -14174,8 +15844,10 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		uint32_t paper;
 	};
 	// 对话框中间的文字是深色，会把一行纸面切成多段。允许段内夹杂这么宽的
-	// 非纸色（字缝 / 笔画），把被文字打断的纸面重新接成一段。
-	constexpr int DialogInkGap = 28;
+	// 非纸色（字缝 / 笔画），把被文字打断的纸面重新接成一段。最大间隙、
+	// 是否禁止跨框、最小段长与纸色占比均由当前场景 profile 决定。
+	const int min_span = wp.style_min_span;
+	const int min_paper_percent = wp.style_min_paper_percent;
 	for (int y = 0; y < source_height; ++y) {
 		const auto* line = source + static_cast<size_t>(y) * source_width;
 		std::array<Seg, 8> segs = {};
@@ -14183,6 +15855,15 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		int run_start = -1;
 		int run_end   = -1;
 		int run_paper = 0;
+		const auto gap_has_frame = [&](const int from, const int to) {
+			for (int gx = std::max(0, from);
+			     gx <= std::min(source_width - 1, to); ++gx) {
+				if (style_dialog_border_like(line[gx] & 0x00ffffffu)) {
+					return true;
+				}
+			}
+			return false;
+		};
 		for (int x = 0; x < source_width;) {
 			if (!paper_at(x, y, line[x] & 0x00ffffffu)) {
 				++x;
@@ -14200,14 +15881,27 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 				}
 				const int span = run_end - run_start + 1;
 				// 纸色要占整段的足够比例，避免把背景上零散同色像素连成假块。
-				if (span >= 96 && run_paper * 100 >= span * 45 &&
+				if (span >= min_span &&
+				    run_paper * 100 >= span * min_paper_percent &&
 				    seg_count < segs.size()) {
 					segs[seg_count++] = {run_start, run_end,
 					                     line[run_start] & 0x00ffffffu};
 				}
 				run_start = -1;
 			};
-			if (run_start >= 0 && start - run_end - 1 <= DialogInkGap) {
+			bool connect = false;
+			if (run_start >= 0) {
+				const int gap = start - run_end - 1;
+				const bool frame_gap = gap_has_frame(run_end + 1, start - 1);
+				if (gap <= wp.style_ink_gap &&
+				    !(wp.style_break_on_frame_gap && frame_gap)) {
+					connect = true;
+				} else if (wp.style_max_ink_gap > wp.style_ink_gap &&
+				           gap <= wp.style_max_ink_gap && !frame_gap) {
+					connect = true;
+				}
+			}
+			if (connect) {
 				run_paper += end - start + 1;
 				run_end = end;
 			} else {
@@ -14219,7 +15913,8 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 		}
 		if (run_start >= 0) {
 			const int span = run_end - run_start + 1;
-			if (span >= 96 && run_paper * 100 >= span * 45 &&
+			if (span >= min_span &&
+			    run_paper * 100 >= span * min_paper_percent &&
 			    seg_count < segs.size()) {
 				segs[seg_count++] = {run_start, run_end,
 				                     line[run_start] & 0x00ffffffu};
@@ -14234,14 +15929,17 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 				if (used[j]) {
 					continue;
 				}
-				// 抖动纸面的左右端点会随行相位变化，不能再要求端点接近。
-				// 只要两行的主体大面积重叠，它们就是同一块矩形纸面。
+				// 抖动纸面的左右端点会随行相位变化，不要求端点完全相等；
+				// 但纵向两块纸面必须彼此都被覆盖大半才算同一块。只按较窄
+				// 一侧算比例会让窄菜单纸面被横贯整屏的假纸面块吞并——菜单
+				// 和右侧面板纸色相同、中间隔着完整棕色边框，两者不能合并。
 				const int overlap = std::min(segs[j].x1, open[i].x1) -
 				                    std::max(segs[j].x0, open[i].x0) + 1;
-				const int narrower =
-				        std::min(segs[j].x1 - segs[j].x0 + 1,
-				                 open[i].x1 - open[i].x0 + 1);
-				if (overlap > 0 && overlap * 100 >= narrower * 70) {
+				const int seg_w = segs[j].x1 - segs[j].x0 + 1;
+				const int blk_w = open[i].x1 - open[i].x0 + 1;
+				if (overlap > 0 &&
+				    overlap * 100 >= seg_w * wp.style_min_overlap_percent &&
+				    overlap * 100 >= blk_w * wp.style_min_overlap_percent) {
 					used[j]        = true;
 					open[i].x0     = std::min(open[i].x0, segs[j].x0);
 					open[i].x1     = std::max(open[i].x1, segs[j].x1);
@@ -14255,10 +15953,31 @@ void detect_dialogs_by_style(const uint32_t* source, const int source_width,
 				}
 			}
 			if (!extended) {
+				// 纵向同样以边框为界：当前行在块宽度范围内若出现
+				// 连续的非纸面长条（完整的横向边框线），说明两块纸面
+				// 分属不同窗口，立即收块，不能再用 missed 容忍跨过去。
+				bool horizontal_border = false;
+				if (wp.style_break_on_frame_gap) {
+					const int bwidth = open[i].x1 - open[i].x0 + 1;
+					int run = 0;
+					int longest = 0;
+					for (int gx = open[i].x0; gx <= open[i].x1; ++gx) {
+						if (gx < 0 || gx >= source_width ||
+						    !paper_at(gx, y, line[gx] & 0x00ffffffu)) {
+							++run;
+							longest = std::max(longest, run);
+						} else {
+							run = 0;
+						}
+					}
+					horizontal_border =
+					        bwidth > 0 && longest * 100 >= bwidth * 70;
+				}
 				// 菜单各栏之间有一至数像素高的横向分隔框。让纸面块跨过
 				// 这条细线继续配对，否则每一栏都只有十几像素高，必然被
 				// 当成小块丢弃，整个菜单也就进不了窗口矩形。
-				if (open[i].missed < 4 && next_count < next.size()) {
+				if (!horizontal_border && open[i].missed < 4 &&
+				    next_count < next.size()) {
 					auto carried = open[i];
 					++carried.missed;
 					next[next_count++] = carried;
@@ -14287,6 +16006,7 @@ void window_verify(const uint32_t* source, const int source_width,
 	uint16_t pointer_x = 0;
 	uint16_t pointer_y = 0;
 	const bool has_pointer = MOUSEDOS_GetCursorPosition(pointer_x, pointer_y);
+	const auto& wp = window_profile_active();
 
 	size_t kept = 0;
 	for (size_t i = 0; i < window_rect_count; ++i) {
@@ -14332,7 +16052,7 @@ void window_verify(const uint32_t* source, const int source_width,
 			}
 		}
 
-		if (exposed < WindowMinExposedSamples) {
+		if (exposed < wp.min_exposed_samples) {
 			// 露出的部分太少：既证明不了它在，也证明不了它没了。
 			// 保留记录，被压住的像素本来也不会画 HD。
 			if (window.hidden_frames < 0xffff) {
@@ -14411,15 +16131,32 @@ void window_verify(const uint32_t* source, const int source_width,
 		// 残留一个永不消失的低清矩形。
 		const bool small_panel =
 		        window_small_panel_size(window.width, window.height);
+		// 建筑内带雕刻边框的窗口按形状核验存活，不比对边框颜色：边框花纹
+		// 会有调色板轮换/动画，颜色签名会周期失配导致菜单几秒后被误删；
+		// 形状（四边雕刻纹连续性）不受颜色变化影响。菜单关闭后原位置变成
+		// 面板文字/纸面，四边形状检查失败，仍会正常进入下面的丢失流程。
+		if (!small_panel && wp.border_ring_side_min_percent > 0 &&
+		    window_border_shape_ok(source, source_width, source_height,
+		                           window.x, window.y, window.width,
+		                           window.height, wp.border_ring_band,
+		                           wp.border_ring_side_min_percent)) {
+			window.lost_frames = 0;
+			sea2_trace_event(
+			        "VERIFY keep-shape %d,%d %dx%d exp=%d mism=%d paper=%d/%d",
+			        window.x, window.y, window.width, window.height, exposed,
+			        mismatched, paper_hits, paper_samples);
+			window_rects[kept++] = window;
+			continue;
+		}
 		const int mismatch_limit =
-		        small_panel ? WindowSmallPanelBorderMismatchPercent
-		                    : WindowBorderMismatchPercent;
+		        small_panel ? wp.small_panel_border_mismatch_percent
+		                    : wp.border_mismatch_percent;
 		const bool paper_ok =
 		        !(small_panel && window.paper != 0) || paper_present;
 		if (paper_lost || !paper_ok ||
 		    mismatched * 100 > exposed * mismatch_limit) {
 			++window.lost_frames;
-			if (window.lost_frames >= WindowLostFrames) {
+			if (window.lost_frames >= wp.lost_frames) {
 				sea2_trace_event(
 				        "VERIFY drop border %d,%d %dx%d mismatch=%d/%d limit=%d",
 				        window.x, window.y, window.width, window.height,
@@ -14476,6 +16213,7 @@ void window_frame_diff_candidates(const uint32_t* source,
 	if (!source || source_width != VgaWidth || source_height != VgaHeight) {
 		return;
 	}
+	const auto& wp = window_profile_active();
 	static std::array<uint8_t, FrameDiffLen> changed = {};
 	changed.fill(0);
 	int changed_blocks = 0;
@@ -14553,8 +16291,8 @@ void window_frame_diff_candidates(const uint32_t* source,
 		const int py1 = (b.by1 + 1) * FrameDiffBlock - 1;
 		const int w   = px1 - px0 + 1;
 		const int h   = py1 - py0 + 1;
-		if (w < WindowMinWidthPx || h < WindowMinHeightPx ||
-		    w * h < WindowMinAreaPx) {
+		if (w < wp.min_width || h < wp.min_height ||
+		    w * h < wp.min_area) {
 			return;
 		}
 		// 细长条是文字行 / 分隔线，不是窗口。
@@ -14573,11 +16311,11 @@ void window_frame_diff_candidates(const uint32_t* source,
 		window_ring_stats(source, source_width, source_height, px0, py0, w, h,
 		                  paper, ring_percent, weakest_side);
 		const bool strong_ring =
-		        ring_percent >= WindowRingMinPercent &&
-		        (weakest_side >= WindowRingSideMinPercent ||
-		         ring_percent >= WindowRingStrongPercent) &&
-		        paper_percent >= WindowRingOnlyPaperMinPercent;
-		if (paper_percent < WindowPaperMinPercent && !strong_ring) {
+		        ring_percent >= wp.ring_min_percent &&
+		        (weakest_side >= wp.ring_side_min_percent ||
+		         ring_percent >= wp.ring_strong_percent) &&
+		        paper_percent >= wp.ring_only_paper_min_percent;
+		if (paper_percent < wp.paper_min_percent && !strong_ring) {
 			return;
 		}
 		sea2_trace_event("FRAMEDIFF %d,%d %dx%d paper=%d ring=%d weak=%d",
@@ -14679,14 +16417,12 @@ void window_update(const uint32_t* source, const int source_width,
 		window_frame_diff_candidates(source, source_width, source_height);
 	}
 
-	// 建筑内窗口（菜单 / 面板）都是整块一次性画完的。候选年龄 / 稳定确认
-	// 压到最低，保证整块画完当帧就成窗；顶部的小条由恢复阶段的"当前右侧
-	// 累积写入"立即覆盖，不再为了等它而多停一批，避免识别速度又降下来。
-	const uint32_t still_batches_needed = scene_in_building ? 1
-	                                                        : WindowAccumStillBatches;
-	const int age_needed = scene_in_building ? 1 : WindowCandidateAge;
-	const uint32_t stable_frames_needed =
-	        scene_in_building ? 1 : WindowCandidateStableFrames;
+	// 候选年龄 / 稳定确认 / 累积批次的时序同样由场景 profile 给出：
+	// 建筑内菜单整块一次性画完，压到 1 帧；通用场景维持原有防抖。
+	const auto& wp = window_profile_active();
+	const uint32_t still_batches_needed = wp.accum_still_batches;
+	const int age_needed = wp.candidate_age;
+	const uint32_t stable_frames_needed = wp.candidate_stable_frames;
 	if (vga_write_dirty) {
 		// 把本批写入并进累积图。整块界面画完后（连续几批没有新字节）再
 		// 一次性切矩形，这样 8 行高的横带也能拼成完整的窗口。
@@ -14754,7 +16490,7 @@ void window_update(const uint32_t* source, const int source_width,
 		// 用后续几帧的新画面重试，避免整块菜单被永久漏掉；结构性拒绝
 		// 或重试次数超限才彻底丢弃。
 		if (accept == WindowAccept::Retry &&
-		    candidate.reject_count < WindowCandidateRetryLimit) {
+		    candidate.reject_count < wp.candidate_retry_limit) {
 			++candidate.reject_count;
 			continue;
 		}
@@ -15283,29 +17019,90 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 				// 参考完全相同，直接抄 source 就会把繁体旧字带进菜单。
 				// 优先用该窗口预先算好的纸色（与抖动相位无关）；没有时再
 				// 就近找本帧新画出来的纸色，绝不把旧底图原像素抄回来。
-				uint32_t paper = color_row != nullptr ? color_row[x - bx0] : 0;
-				if (paper == 0) {
-					for (int distance = 1; distance <= 12 && paper == 0;
-					     ++distance) {
-						for (int direction = -1; direction <= 1; direction += 2) {
-							const int nx = x + direction * distance;
-							if (nx < bx0 || nx >= bx1) {
-								continue;
+				// 但选中菜单项的反色高亮条是黑底，黑底像素可能与参考里的
+				// 旧字形像素偶然相等；它整行都是非纸色黑底，不是纸面
+				// 抖动空洞。用"同一行、同一窗口实测区"的主色判断：纸面行
+				// 主色是纸色，高亮条行主色是黑色（边框橙色只是少数，白字
+				// 也只是少数）。只有主色是纸色的行才按纸面补色，否则保留
+				// source 原色，避免黑底（尤其紧贴上方纸面的高亮条顶行）
+				// 被纸色挖出破洞。行统计按 (y, x 范围) 缓存，同一行只算
+				// 一次，避免逐像素扫描邻域拖慢建筑内渲染。
+				static int ctx_cache_y   = -1;
+				static int ctx_cache_x0  = 0;
+				static int ctx_cache_x1  = 0;
+				static bool ctx_paper_row = false;
+				int span_x0              = x;
+				int span_x1              = x;
+				while (span_x0 - 1 >= bx0 && force_row[span_x0 - 1 - bx0] == 2) {
+					--span_x0;
+				}
+				while (span_x1 + 1 < bx1 && force_row[span_x1 + 1 - bx0] == 2) {
+					++span_x1;
+				}
+				if (ctx_cache_y != y || ctx_cache_x0 != span_x0 ||
+				    ctx_cache_x1 != span_x1) {
+					uint32_t colors[16] = {};
+					int counts[16]      = {};
+					int n               = 0;
+					const int total     = span_x1 - span_x0 + 1;
+					for (int nx = span_x0; nx <= span_x1; ++nx) {
+						const uint32_t c = src_row[nx] & 0x00ffffffu;
+						int k            = 0;
+						for (; k < n; ++k) {
+							if (colors[k] == c) {
+								++counts[k];
+								break;
 							}
-							const uint32_t candidate = src_row[nx] & 0x00ffffffu;
-							if (candidate == (ref_row[nx] & 0x00ffffffu) ||
-							    !style_paper_like(candidate)) {
-								continue;
-							}
-							paper = candidate;
-							break;
+						}
+						if (k == n && n < 16) {
+							colors[n] = c;
+							counts[n] = 1;
+							++n;
 						}
 					}
+					int best     = 0;
+					uint32_t dom = 0;
+					for (int k = 0; k < n; ++k) {
+						if (counts[k] > best) {
+							best = counts[k];
+							dom  = colors[k];
+						}
+					}
+					ctx_cache_y   = y;
+					ctx_cache_x0  = span_x0;
+					ctx_cache_x1  = span_x1;
+					ctx_paper_row = total > 0 && best * 100 >= total * 40 &&
+					                style_paper_like(dom);
 				}
-				if (paper == 0) {
-					continue;
+				if (ctx_paper_row) {
+					uint32_t paper =
+					        color_row != nullptr ? color_row[x - bx0] : 0;
+					if (paper == 0) {
+						for (int distance = 1; distance <= 12 && paper == 0;
+						     ++distance) {
+							for (int direction = -1; direction <= 1;
+							     direction += 2) {
+								const int nx = x + direction * distance;
+								if (nx < bx0 || nx >= bx1) {
+									continue;
+								}
+								const uint32_t candidate =
+								        src_row[nx] & 0x00ffffffu;
+								if (candidate ==
+								            (ref_row[nx] & 0x00ffffffu) ||
+								    !style_paper_like(candidate)) {
+									continue;
+								}
+								paper = candidate;
+								break;
+							}
+						}
+					}
+					if (paper == 0) {
+						continue;
+					}
+					color = paper;
 				}
-				color = paper;
 			}
 			for (int dy = 0; dy < HdScale; ++dy) {
 				uint32_t* out = dst_rows[dy] +
@@ -15536,6 +17333,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		interior_miss_frames = 0;
 		building_probe_frames = 0;
 		scene_building_reported = false;
+		graph_search_signature_valid = false;
+		graph_unlocated_cursor = 0;
+		for (auto& art : graph_arts) {
+			art.matched = false;
+		}
 		scene_probe_pending  = true;
 		scene_probe_candidate = Sea2Scene::Unknown;
 		scene_probe_stable   = 0;
@@ -15761,11 +17563,11 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 		                              scene_in_building);
 	}
 
-	// 第3层：主菜单与计算器。计算器（整块位图窗口）必须画在第2层窗口与
-	// 立绘之后、是否选择框之前，保证"高层次遮挡低层次"。主菜单目前只靠文字
-	// 识别，不做整屏匹配，因此没有独立的第3层绘制内容。
+	// 第3层：计算器与 GRAPH 事件插画。必须画在第2层窗口与立绘之后、
+	// 是否选择框之前，保证"高层次遮挡低层次"。计算器只在建筑内出现，
+	// 事件插画在建筑/航海/战斗等场景都会出现；港口主界面不运行 GRAPH 管线。
 	if (source_width == VgaWidth && source_height == VgaHeight &&
-	    sea2_scene == Sea2Scene::Port && !scene_gate_detect_phase()) {
+	    scene_gate_allows_graph_pictures()) {
 		draw_graph_pictures(source, source_width, destination,
 		                    destination_stride);
 	}
