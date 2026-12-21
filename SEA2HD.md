@@ -571,7 +571,7 @@ KAO/portraits/%03u.png      // u = entry，0..255
 | 机制 | 目的 | 主要常量 |
 | --- | --- | --- |
 | **覆盖矩形**（cover rects） | 记录"游戏在哪些矩形上画了东西"，HD 图层在这些地方让位 | `MaxCoverRects = 24`、`CoverMinPixels = 512` |
-| **窗口注册表**（windows） | 识别成块的面板，做像素级还原 | `MaxWindows = 16`、`WindowLostFrames = 3`、`WindowMaxScreenPercent = 60` |
+| **窗口注册表**（windows） | 识别成块的面板，做像素级还原 | `MaxWindows = 16`、`WindowProfile.lost_frames`（默认 3）、`WindowMaxScreenPercent = 60` |
 | **层级占位**（layer claims） | 给同帧内的多层 HD 素材排先后 | `MaxLayerClaims = 8` |
 
 ### 9.2 覆盖矩形
@@ -583,24 +583,72 @@ KAO/portraits/%03u.png      // u = entry，0..255
 
 ### 9.3 窗口注册表
 
-窗口常量群在 `sea2_hd.cpp:5223-5296`：
+窗口阈值**按场景分档**集中放在 `WindowProfile`（`sea2_hd.cpp:5550-5694`，2026-12-16 重构）：
 
-| 常量 | 值 | 行号 |
+- `window_profile_default()`：港口普通画面、航海、新游戏、赌博等通用场景，沿用原有严格门槛。
+- `window_profile_building()`：建筑内场景，针对小菜单放宽尺寸/样式扫描门槛，同时用更硬的纸色+边框证据防误登记。
+- `window_profile_active()`：按 `scene_in_building` 返回当前 profile。**识别函数里不得再散落 `scene_in_building` 阈值分支**；新增场景阈值请在此函数按 `sea2_scene` 分流并新增一套 profile。
+
+| 常量 / 字段 | 值 / 位置 | 说明 |
 | --- | --- | --- |
-| `WindowMinWidthPx` | 64 | `5227` |
-| `WindowMinHeightPx` | 48 | `5228` |
-| `WindowMinAreaPx` | 160 × 80 | `5231` |
-| `WindowFillRunBytes` | 6 | `5232` |
-| `WindowLostFrames` | 3 | `5264` |
-| `WindowMaxScreenPercent` | 60 | `5273` |
-| `WindowRingStrongPercent` | 50 | `5260` |
-| `MaxWindows` | 16 | `5281` |
+| `WindowFillRunBytes` | 6 | 横边连续写入字节门槛（跨场景共用） |
+| `WindowMaxScreenPercent` | 60 | 单窗口最大屏幕面积占比（跨场景共用） |
+| `WindowMaxAspectRatio` | 5 | 窗口双向宽高比上限（跨场景共用） |
+| `MaxWindows` | 16 | 窗口注册表容量 |
+| `WindowProfile.min_width / min_height` | 64 / 48 | 窗口最小宽高 |
+| `WindowProfile.min_area` | 默认 160×80；建筑 64×48 | 通用面积门；建筑内另由 `allow_small_area` 与小面板强化证据共同把关 |
+| `WindowProfile.lost_frames` | 3 | 连续核验失败多少帧后删除窗口 |
+| `WindowProfile.paper_min_percent / ring_min_percent / ring_strong_percent / ring_side_min_percent` | 默认与建筑均 45 / 50 / 50 / 25 | 纸色与被遮挡边框证据门槛 |
+| `WindowProfile.candidate_age / candidate_stable_frames / accum_still_batches` | 默认 4 / 2 / 4；建筑 1 / 1 / 1 | 候选确认时序 |
+| `WindowProfile.style_min_span / style_min_paper_percent / style_ink_gap / style_max_ink_gap` | 默认 96 / 45 / 28 / 28；建筑 48 / 30 / 28 / 44 | 样式扫描纸面分段参数；建筑内允许跨更长文字间隙，但 `style_break_on_frame_gap=true` 禁止跨棕色边框拼接 |
+| `WindowProfile.style_min_block_width / style_narrow_block_border_margin` | 默认 96 / 0；建筑 48 / 9 | 建筑内窄纸面块识别后向四周扩 9px 包住多色雕刻外框（实测边框厚 6–10px） |
+| `WindowProfile.small_area_paper_min_percent / small_area_ring_min_percent / small_area_side_min_percent` | 默认启用时 50 / 50 / 25 | 建筑内放宽面积门后对小矩形的额外硬证据 |
+| `WindowProfile.reject_left_wide_x_max / reject_left_wide_min_width` | 建筑 96 / 384；默认关闭 | 建筑内拒绝从主画面左缘开始的大片横向重绘 |
+| `WindowProfile.shape_iou_min_percent / shape_iou_wide_extra` | 85 / +7 | 形状核验阈值（宽 >260 时加严） |
 
-`WindowRingStrongPercent = 50` 与 `WindowMaxScreenPercent = 60` 的取舍写在 `sea2_hd.cpp:5254-5273` 的长注释里，核心是：
+`WindowRingStrongPercent = 50` 与 `WindowMaxScreenPercent = 60` 的取舍核心是（原注释已并入 profile 定义）：
 
 > 屏幕环只统计**强变化**。阈值 70 太低，海上白天画面本身就在动，整片海面会被登记成窗口；但也不能提到 85 —— 一次真正的窗口重画大约只改动环的一半像素，提太高窗口就再也建不起来。50 是"海面永远到不了、真窗口稳稳超过"的位置。
 
 > `WindowMaxScreenPercent = 60` 的原因：海上场景的屏幕环几乎全在动，一个真窗口只占环的一小半，所以窗口能正常注册；但"整片海"也满足"超过一半像素在变"，于是被当成一个巨窗口登记，把 HD 底图整片盖掉。上限按面积卡住这种退化。
+
+#### 建筑内小菜单识别与分场景 Profile（2026-12-16）
+
+**问题**：码头内景是 `SCENES/graph-009`，其主菜单框实测约 `(487,144)-(561,240)`、尺寸约 **75×97**，位于右侧面板上但离屏幕边缘很远。它长期没登记成窗口：
+
+- `WindowMinAreaPx = 160×80 = 12800` 的面积门把 75×97 挡住；
+- 样式扫描要求纸面段跨度 ≥96px，菜单内侧纸面只有约 57px，无法成块；
+- 刚进码头时能正常显示，是因为 `FRAMEDIFF` 用 8px 格子凑出临时膨胀候选 `480,144 104x128` 刚好过面积门；该临时窗口丢失后静态画面无法重新生成合格候选，港口框体 HD 层（`FRAMES/port.png` 右侧信息面板烘焙标签）就透进菜单；
+- 日志里的 `487,176 152x57`、`484,240 155x94`、`478,144 161x190` 等大候选实际是右侧港口信息面板，不是菜单本身；贴屏幕右缘规则与此问题无关，**不要**为此放宽 `x + width >= source_width - 2`。
+
+**修复**：
+- 引入 `WindowProfile` 后，建筑内启用 `window_profile_building()`：面积门降到 64×48 并由 `allow_small_area` 放行，但小矩形必须同时满足纸色 ≥50%、边框 ≥50%、最弱边 ≥25%；
+- 样式扫描建筑内允许窄纸面（最小段长 48、纸色占比 30%）、文字间隙放宽到 44px 且禁止跨 `style_frame_like` 棕色边框拼接；识别出的窄块（宽 <96）向四周扩 8px 恢复外圈粗框；
+- 写追踪、样式扫描、帧差、形状核验、存活核验、候选时序全部只读当前 profile，不再各自写 `scene_in_building ? ...`；
+- **撤掉 `graph-012` 特例**：此前 `draw_scene_pictures()` 在 `scene_picture_art->name == "graph-012"` 时整体跳过 `draw_port_picture()`，那是对事务所内景（不是码头；旧注释写错成"码头/港务人员"）延迟穿透的历史绕行，会连带丢掉整个框体高清层。现在恢复无条件绘制，事务所与码头都靠窗口登记回盖菜单区域。
+
+**留档提醒**：若后续场景（航海、新游戏、赌博、事务所特殊菜单等）需要独立阈值，在 `window_profile_active()` 增加新 profile 并在文档此表登记默认值/覆盖值，不要直接修改 `window_profile_default()` 后放任其他场景共用新值。
+
+#### 码头菜单形状识别收敛与二层误识别修复（2026-12-17）
+
+2026-12-16 放开门槛后，码头主菜单仍间歇性穿透/误识别，逐轮日志（`sea2_window_events.txt` 的 `STYLEBLK / FLATBLK / EXPAND / WINPASS / WINRETRY / REGISTER / VERIFY`）与截图逐像素实测把问题收敛到四点，最终方案完全基于**形状**、不依赖绝对颜色：
+
+1. **外框定位改为“边框带”直接搜索**（`expand_candidate_along_border_sides()`）
+   - 早期靠左右竖边逐行扩展再吸附行/列：边框外是港口面板纹理时竖边判据一路越界（实测扩到 `141..245`，真框 `144..241`）；选中高亮条或光标重绘又会提前打断扩展，把窗口缩成半块（`480,168 80x72`、`480,147 80x93`），顶部黑底行失去覆盖。
+   - 现直接在候选上下/左右一定范围内搜索“实心条纹带”：连续 2–14 行（列），每条线满足主色占整条 ≥65%、相邻同色 ≥50%、主色非纸色，且带内至少出现 2 种不同主色。真雕刻边框是黑/橙/青等多色实心条纹；选中高亮条是 16 行以上同色黑底（长度和颜色数都不满足），面板底纹、正文、抖动行也达不到主色/同色比例。最上/最下、最左/最右满足条件的带即窗口外缘；输入宽度放宽到 108 以兼容偏宽样式块（如 `475,176 78x57`）。实测码头主菜单从各式 `in` 稳定收敛为 `480,144 80x96`。
+   - 样式扫描的横向拼接与纵向接续统一按“边框断开 + 双向宽度重叠 ≥70%”规则，窄菜单不再被右侧整屏假纸面块吞并。
+
+2. **边框闭合校验增加“多色实心条纹带”要求**（`window_border_shape_ok()`）
+   - 只看结构化像素占比时，进入二层界面后游戏频繁重画右侧面板，`FRAMEDIFF 480,200 152x144`、两个 `FLATBLK` 合并出的 `477,101 157x237`（整块右侧面板）等假候选都因面板内容“很花”而通过结构密度 ≥75% 被登记，叠加在真菜单上造成穿透/闪烁。
+   - 现在四条边除结构密度外，每条边带内必须至少有 2 条线满足上述实心条纹特征，且这些线的主色至少 2 种不同颜色；面板碎片、文字围出的空白块、面板重绘矩形凑不出四边多色实心条纹带，统一 `REJECT border`。该检查同时覆盖写追踪、帧差、扁平纸面与样式扫描入口。
+
+3. **选中反色高亮条与纸面抖动空洞区分**（`window_restore_pixels()`）
+   - 菜单纸面为抖动填充，游戏没重写的纸面像素与参考旧底图相同，原逻辑把 `dialog_pixel && same_reference` 像素统一补成窗口纸色，以免旧繁体字被抄回。选中项是黑底反色条，其黑底像素若恰好与参考旧标签的黑色笔画相同也会命中该分支，被替换成纸色，在“出航”黑底上挖出旧标签形状的浅色残影。
+   - 现按当前行、当前窗口实测区的主色判断：只有**行主色是纸色**（占比 ≥40% 且 `style_paper_like`）才执行纸面补色；高亮条行主色为黑色，保留 source 原色。统计按 `(y, x 范围)` 缓存，每行只算一次。
+   - 存活核验对建筑内带雕刻边框的窗口按形状检查（`VERIFY keep-shape`），不比对边框颜色，避免调色板/动画变化导致几秒后误删。
+
+4. **插桩开销**
+   - `sea2_trace_event()` 由逐行 `fflush` 改为每 64 行批量刷盘；`EXPAND`、`REJECT border by=style/flat` 只在几何变化时记录，避免建筑内每帧几十条日志拖慢帧率。仍需完整日志时保留 exe 同目录 `sea2_trace_on` 文件，不需要时删除即可关闭插桩。
 
 `rect_is_overlay` / `RECTKEEP` 那一步**被撤回了**（`5251`）：它曾经用 50 像素的位移阈值把小矩形当"浮在窗口上的东西"保留，但海上场景每帧有大量像素在动，几十个位移就能造出一个矩形，于是它把海面判成浮层、把 HD 海面压回低清像素。撤回后改用"位移超过 64 像素才算窗口边缘"（`WindowBorderShift`）来区分。
 
@@ -612,7 +660,7 @@ KAO/portraits/%03u.png      // u = entry，0..255
 | --- | --- | --- |
 | 双向宽高比 ≤ 5 | `WindowMaxAspectRatio = 5` | 宽扁长条（地平线、装饰边框）与窄高竖条（卷轴纹、分隔线）一律 `REJECT aspect`。现有窗口最极端的形状是 192x48（4.0）与 104x128（1.23） |
 | 只靠环证据时纸色 ≥ 30% | `WindowRingOnlyPaperMinPercent = 30` | `strong_ring` 放行必须同时满足纸色门槛；`paper=21` 这类候选不再够格。同样的约束施加到 `FRAMEDIFF` 候选合并处 |
-| 宽扁矩形形状门槛 85% | `WindowShapeIouMinPercent + 7` | `width > 260` 时 `iou` 门槛从 78 提到 85，避免装饰纹理凑出形状分 |
+| 宽扁矩形形状门槛 85% | `WindowProfile.shape_iou_min_percent + shape_iou_wide_extra`（85 + 7） | `width > 260` 时 `iou` 门槛从 78 提到 85，避免装饰纹理凑出形状分 |
 
 
 窗口管线函数：
@@ -635,15 +683,15 @@ KAO/portraits/%03u.png      // u = entry，0..255
 修复前有两条永生路径：
 
 - **纸色还在就跳过边框核验**：矩形内只要有 ≥20% 像素落在纸色容差内（`paper_like`，每通道差之和 ≤12），就直接清零 `lost_frames`。关框后露出的地图大片米黄与纸色相近，这条会被底图触发。
-- **keep-hidden 无上限**：能核对的边框采样点少于 `WindowMinExposedSamples` 时无条件保留，`hidden_frames` 一直累加。
+- **keep-hidden 无上限**：能核对的边框采样点少于 `WindowProfile.min_exposed_samples`（默认 8）时无条件保留，`hidden_frames` 一直累加。
 
 现在：
 
 - **纸色不再单独续命**：`paper_lost` 只置标志（纸色 <1%），丢失计数统一累加一次；边框核验始终执行，`mismatched * 100 > exposed * 门槛` 即累计丢失帧，纸色再多也不豁免。
-- **小面板（192×48 事件提问框、144×56 是/否框）门槛收紧**：内容静态、开着时边框签名恒等于登记值（实测失配 0），存活条件改为"边框不符 ≤ `WindowSmallPanelBorderMismatchPercent = 40%` **且** 纸面仍 ≥20%"，否则 3 帧内删除（日志 `VERIFY drop border … limit=40`）。
+- **小面板（192×48 事件提问框、144×56 是/否框）门槛收紧**：内容静态、开着时边框签名恒等于登记值（实测失配 0），存活条件改为"边框不符 ≤ `WindowProfile.small_panel_border_mismatch_percent`（40%）**且** 纸面仍 ≥20%"，否则 3 帧内删除（日志 `VERIFY drop border … limit=40`）。
 - **keep-hidden 加上限**：小面板连续被压住超过 `WindowSmallPanelHiddenFrames = 180` 帧即删除（日志 `VERIFY drop hidden`）。
 
-新增常量与函数：`WindowSmallPanelPaperMinPercent = 55`、`WindowSmallPanelBorderMismatchPercent = 40`、`WindowSmallPanelHiddenFrames = 180`、`window_small_panel_size()`（与 `WindowSmallPanelSizes` 共用同一张白名单）。
+相关阈值与函数：`WindowProfile.small_panel_paper_min_percent = 55`、`WindowProfile.small_panel_border_mismatch_percent = 40`、`WindowSmallPanelHiddenFrames = 180`、`window_small_panel_size()`（与 `WindowSmallPanelSizes` 共用同一张白名单）。
 
 ### 9.4 指针
 
@@ -1072,7 +1120,7 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 
 - 窗口登记与边框签名校验必须跳过指针覆盖的采样点（标记无效采样点），否则指针停在对话框上会污染签名、窗口被误删、底层穿透。
 - 窗口识别/遮挡记账要迁到 `vga_memory.cpp` 的 VGA 页处理写入钩子 —— 游戏的大块填充绕过 blitter 钩子直接写帧缓冲。
-- 窗口常量现状：`WindowMinWidthPx = 64`、`WindowMinHeightPx = 48`、`WindowMinAreaPx = 160*80`、`WindowFillRunBytes = 6`、`WindowLostFrames = 3`、`WindowMaxScreenPercent = 60`、**`WindowRingStrongPercent = 50`**、`MaxWindows = 16`（`sea2_hd.cpp:5222-5351`）。注意 `WindowRingStrongPercent` 早期记忆里记的 70 已过期，当前是 50。
+- 窗口阈值现状（2026-12-16 起）：按场景集中到 `WindowProfile`（`sea2_hd.cpp:5550-5694`），默认档 `window_profile_default()` 保留原值（最小 64×48、面积 160×80、纸色 45%、边框 50%、lost_frames=3、候选 4/2/4 帧等），建筑档 `window_profile_building()` 单独放宽小菜单门槛；跨场景共用常量剩 `WindowFillRunBytes = 6`、`WindowMaxScreenPercent = 60`、`WindowMaxAspectRatio = 5`、`MaxWindows = 16`。详见 §9.3。
 - `rect_is_overlay` / `RECTKEEP` 那一步已被撤销（`sea2_hd.cpp:5251`、`5254-5273` 有完整说明），原因是海上场景每帧移动大量像素。
 - 人物属性面板是尺寸可变、只有边框样式固定的第 2 层整块界面，**不能**用固定尺寸参考图匹配管线。正确处理是：正常绘制第 1 层底图，再用第 2 层属性框覆盖上去，而不是靠遮挡判定去阻止底图绘制。靠"放宽登记门槛 / 累积写入 / 尺寸稳定判定"适配它的方案**全部已否决**（属性面板是 16 像素碎片段写入，卡在 48 像素行长门槛上）。
 - 仅靠窗口的 batch/order 时序无法区分游戏内主菜单、普通对话框、建筑内菜单框 —— 三者共享同一 `WindowRect` 且纸色一致。主界面层级要"几何范围 + 文字内容识别"联合判定，次序：普通对话框/建筑菜单/面板 < 主菜单 < 是否确认框 < 指针。
@@ -1243,6 +1291,8 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 | 2026-12-14 | 修复资料框头像穿透与低清：`window_restore_pixels` 的立绘保护改为只认本帧 `painted_last`（每帧清零、实际绘制后置位），并把保护范围从六固定框扩到所有 KAO64 立绘本体（`covered == 0`）；六固定框装饰外框在资料框 / 真实窗口覆盖处不再保留高清，消除外框穿透对话框、对话框头像被恢复成 4× 的两个问题 | §14.8 |
 | 2026-12-15 | 修复点击头像后、资料框展开前右下角出现的窄原图条：`ProfileDialogSkipGuard` 由 18 改为 8。18px 的"取消外框保护"矩形大于 16px 的恢复范围，资料框展开时纸面还没扫到最右头像，外框先被压成 4× 且落在恢复范围之外。现抑制范围 8px 完整落在恢复 16px 内 | §9.6、§14.8 |
 | 2026-12-15 | 撤销"资料框中部低清条 = 软件指针写入累积块"的修复（`SEA2_HD_SetCursorPainting`、选人画面小累积块过滤）并还原部署。实机复验无效，定位错误。`ProfileDialogSkipGuard = 8` 保留；中部窄条根因待重新定位 | §9.6 |
+| 2026-12-16 | 修复码头主菜单（`graph-009` 内景，菜单框约 75×97）穿透并引入分场景 `WindowProfile`：建筑档放宽小窗口面积门与样式扫描窄纸面识别（辅以更硬的纸色/边框证据、窄块外扩 9px 包边框），默认档数值不变；所有识别函数统一读取当前 profile，不再散落 `scene_in_building` 阈值分支。同时撤掉事务所 `graph-012` 整体跳过 `draw_port_picture()` 的特例 | §9.3 |
+| 2026-12-17 | 码头菜单形状识别收敛：外框定位改为直接搜索多色实心条纹“边框带”（不再依赖左右竖边扩展，解决高亮条/光标重绘下窗口被截短）；`window_border_shape_ok()` 四边增加多色实心条纹带校验，拒绝二层界面中右侧面板重绘产生的 `477,101 157x237`、`480,200 152x144` 等假窗口；`window_restore_pixels()` 纸面补色按行主色判断，只对纸色主色行补洞，修复选中反色黑底行残影/穿透；`sea2_trace_event()` 批量刷盘并节流重复几何日志，缓解建筑内卡顿 | §9.3 |
 
 ### 16.1 存档结构（`sea2\KOUKAI2.DAT`）
 
