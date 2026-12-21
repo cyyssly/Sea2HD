@@ -180,35 +180,6 @@ void sea2_trace_event(const char* fmt, ...)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 临时取证探针（查是/否框外"低清环圈"，定位后删除）
-// layer1 的跳过点定义在 yesno_x 之前，取不到检测状态；由
-// draw_yesno_picture() 每帧把矩形同步过来。探针只覆盖框外 6px 环带。
-// ---------------------------------------------------------------------------
-int sea2_probe_box_x = -1;
-int sea2_probe_box_y = -1;
-int sea2_probe_box_w = 0;
-int sea2_probe_box_h = 0;
-
-bool sea2_probe_in_band(int x, int y)
-{
-	constexpr int margin = 6;
-	if (sea2_probe_box_x < 0 || sea2_probe_box_y < 0) {
-		return false;
-	}
-	if (x < sea2_probe_box_x - margin ||
-	    x >= sea2_probe_box_x + sea2_probe_box_w + margin ||
-	    y < sea2_probe_box_y - margin ||
-	    y >= sea2_probe_box_y + sea2_probe_box_h + margin) {
-		return false;
-	}
-	// 框内由粘贴路径整块盖住，跳过判定在那里没有意义。
-	return x < sea2_probe_box_x ||
-	       x >= sea2_probe_box_x + sea2_probe_box_w ||
-	       y < sea2_probe_box_y ||
-	       y >= sea2_probe_box_y + sea2_probe_box_h;
-}
-
 // ============================================================================
 // 模块 1 · 入口、钩子与场景门控
 // 游戏入口签名匹配、场景探测门控、资源路径解析、立绘框位置定义。
@@ -1674,6 +1645,18 @@ bool inside_profile_outer_rect(const int sx, const int sy)
 {
 	return sx >= ProfileDialogLeft && sx < ProfileDialogRight &&
 	       sy >= ProfileDialogTop && sy < ProfileDialogBottom;
+}
+
+// 资料框外框固定矩形：纸面 / 装饰外框 / 右侧卷轴装饰都落在这个范围里（取
+// profile_dialog_rect 的外框钳位边界）。与 inside_profile_dialog / 纸面掩码不同，
+// 它不依赖本帧纸面扫描状态，开合动画期间同样成立。环带救底图用它做排除：
+// 纸面与装饰外框是均匀色覆盖物，关系位恒为（等于右邻、等于下邻），而参考
+// 底图同关系位像素过半（实测环带邻域 56%~65%），关系位判据会把一半以上的
+// 覆盖物像素放行成高清底图，表现为是/否框周边一圈穿透。
+bool inside_profile_outer_frame(const int sx, const int sy)
+{
+	return sx >= ProfileDialogLeft - 12 && sx < ProfileDialogRight + 16 &&
+	       sy >= ProfileDialogTop - 12 && sy < ProfileDialogBottom + 12;
 }
 
 // How many frames in a row the six portrait boxes stopped carrying a picture as
@@ -11319,18 +11302,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 			const int sx = art.x + x;
 			const int sy = art.y + y;
 			if (crow[x] < HdScale * HdScale / 2) {
-				// 临时探针：是/否框外环带里的透明格；每帧限流 128 条防日志爆量。
-				static unsigned long long crow_frame = 0;
-				static int crow_budget               = 0;
-				if (sea2_hd_frame_index != crow_frame) {
-					crow_frame  = sea2_hd_frame_index;
-					crow_budget = 128;
-				}
-				if (crow_budget > 0 && sea2_probe_in_band(sx, sy)) {
-					--crow_budget;
-					sea2_trace_event("RINGCROW sx=%d sy=%d color=%06X", sx, sy,
-					                 srow[x] & 0x00ffffffu);
-				}
 				continue;  // 素材本身透明的格子
 			}
 			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
@@ -11389,8 +11360,14 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 						// 就是开框时周边一圈掉高清。这一圈是已知第4层覆盖物的邻域，
 						// 改用与调色板无关的关系位判定：本帧像素与参考图在"是否等于
 						// 右邻 / 下邻"上一致，就说明它仍是底图，照常换高清。
+						// 资料框外框范围要排除：纸面 / 装饰外框是均匀色覆盖物，关系
+						// 位恒为（等于右邻、等于下邻），参考底图同关系位像素过半，
+						// 关系位判据会把一半以上的覆盖物像素放行，把高清底图画到资料
+						// 框上并经 frame_map_keep 保留到屏幕，表现为是/否框周边一圈
+						// 穿透（2026-12-21 修复）。
 						const bool ring_base =
 						        sea2_yesno_ring_pixel(sx, sy) &&
+						        !inside_profile_outer_frame(sx, sy) &&
 						        base_relation_matches(x);
 						if (ring_base && sx >= 0 && sx < VgaWidth && sy >= 0 &&
 						    sy < VgaHeight) {
@@ -11404,24 +11381,6 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 						if (!ring_base &&
 						    !(in_portrait_frame_ring(sx, sy) &&
 						      !is_overlay_color(color))) {
-							// 临时探针：是/否框外环带里被跳过的像素（颜色/参考色/
-							// 游程/颜色类）；每帧限流 128 条防日志爆量。
-							static unsigned long long skip_frame = 0;
-							static int skip_budget               = 0;
-							if (sea2_hd_frame_index != skip_frame) {
-								skip_frame  = sea2_hd_frame_index;
-								skip_budget = 128;
-							}
-							if (skip_budget > 0 && sea2_probe_in_band(sx, sy)) {
-								--skip_budget;
-								sea2_trace_event(
-								    "RINGSKIP sx=%d sy=%d color=%06X ref=%06X "
-								    "run=%u cls=%u ovl=%d",
-								    sx, sy, color, lrow[x] & 0x00ffffffu,
-								    static_cast<unsigned>(run_row[x]),
-								    static_cast<unsigned>(cls[x]),
-								    static_cast<int>(is_overlay_color(color)));
-							}
 							continue;
 						}
 					}
@@ -13041,17 +13000,6 @@ void draw_yesno_picture(const uint32_t* source, const int source_width,
 		return;
 	}
 	preload_yesno_art();
-	// 临时探针：同步是/否矩形。layer1 先于本函数运行，读到的是上一帧的
-	// 检测结果；框位置跨帧稳定，滞后一帧不影响取证。
-	if (yesno_x >= 0 && yesno_y >= 0 &&
-	    yesno_arts[0].width > 0 && yesno_arts[0].height > 0) {
-		sea2_probe_box_x = yesno_x;
-		sea2_probe_box_y = yesno_y;
-		sea2_probe_box_w = yesno_arts[0].width;
-		sea2_probe_box_h = yesno_arts[0].height;
-	} else {
-		sea2_probe_box_x = sea2_probe_box_y = -1;
-	}
 	if (yesno_arts[0].width <= 0 || yesno_arts[0].height <= 0) {
 		return;
 	}
