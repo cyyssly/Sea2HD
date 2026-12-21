@@ -18249,7 +18249,16 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				                                       static_cast<int>(pointer_y),
 				                                       cell.background,
 				                                       cell.ink)) {
-					reason = 4;
+					// 指针压在格上时照常画高清：建筑内 DOS 鼠标驱动把 XOR
+					// 光标（背景色 ^0x0f）写进帧缓冲，压在数字上的像素会干扰
+					// 上面的逐像素判定，把吻合度压到阈值以下，数字就闪退低清；
+					// 指针会移动、它自己的像素随后又原样贴回，停画没有意义
+					//（与 reason=5 的指针豁免、循环一"指针下失败说明不了什
+					// 么"同理）。判定仍照常调用（保留高亮行墨/纸互换副作用）；
+					// 只有指针没压着、又对不上，才是真的被换掉了。
+					if (!covered) {
+						reason = 4;
+					}
 				}
 				if (reason != 0) {
 					ascii_skip_trace(static_cast<int>(cell.x),
