@@ -5805,6 +5805,18 @@ std::array<uint8_t, WindowWriteBytes> vga_write_accum = {};
 uint32_t vga_write_accum_batches = 0;
 uint32_t vga_write_accum_still   = 0;
 constexpr uint32_t WindowAccumMaxBatches   = 16;
+// 指针拖尾排除环：每次把写入批并进累积图时记下当刻的指针位置。箭头不是窗口
+// 内容，可它每移动一次就在旧位置恢复背景、在新位置画箭头，这些写入和窗口写入
+// 一样落进 vga_write_accum，最多滞留 WindowAccumMaxBatches 批。建筑内的
+// force_low 写入循环用这个环的指针框并集做排除，右侧高清面板才不会跟着鼠标
+// 扫过的路径掉回低清。环与累积图同生命周期：flush / 换场景 / 模式重置时同清。
+struct PointerTrailPos {
+	uint16_t x = 0;
+	uint16_t y = 0;
+};
+std::array<PointerTrailPos, WindowAccumMaxBatches> pointer_trail_ring = {};
+uint32_t pointer_trail_head  = 0;
+uint32_t pointer_trail_count = 0;
 // 这一批写入发生时的 blit_order。窗口登记时用它当 order，才能和数字格自己
 // 记录的 order 比较先后：窗口 order 更大 = 窗口画在数字之上。
 uint32_t vga_write_order = 0;
@@ -7491,6 +7503,8 @@ void SEA2_HD_SetMode(const std::string& mode, const std::string& assets_path)
 		vga_write_accum.fill(0);
 		vga_write_accum_batches = 0;
 		vga_write_accum_still   = 0;
+		pointer_trail_head  = 0;
+		pointer_trail_count = 0;
 	}
 	trace_enabled = iequals(mode, "trace");
 	sea2_hd_string_trace = trace_enabled;
@@ -13569,6 +13583,8 @@ void drop_scene_text_state()
 	vga_write_accum.fill(0);
 	vga_write_accum_batches = 0;
 	vga_write_accum_still   = 0;
+	pointer_trail_head  = 0;
+	pointer_trail_count = 0;
 	// 新场景没有旧画面的绘制次序概念，遮挡判定全部从头开始。
 	frame_base_batch     = 0;
 	frame_base_known     = false;
@@ -16386,6 +16402,19 @@ void window_update(const uint32_t* source, const int source_width,
 		vga_write_planes.fill(0);
 		vga_write_dirty = false;
 		++vga_write_accum_batches;
+		// 记下本批的指针位置：鼠标每移动一次箭头就重画一次，旧位置背景恢复与
+		// 新位置箭头绘制都落进累积图。建筑内的 force_low 写入循环按这个环排除
+		// 拖尾，右侧高清面板才不会跟着鼠标扫过的路径掉回低清。
+		uint16_t trail_x = 0;
+		uint16_t trail_y = 0;
+		if (MOUSEDOS_GetCursorPosition(trail_x, trail_y)) {
+			pointer_trail_ring[pointer_trail_head] = {trail_x, trail_y};
+			pointer_trail_head =
+			        (pointer_trail_head + 1) % WindowAccumMaxBatches;
+			if (pointer_trail_count < WindowAccumMaxBatches) {
+				++pointer_trail_count;
+			}
+		}
 		if (grew) {
 			vga_write_accum_still = 0;
 		} else {
@@ -16398,6 +16427,8 @@ void window_update(const uint32_t* source, const int source_width,
 			vga_write_accum.fill(0);
 			vga_write_accum_batches = 0;
 			vga_write_accum_still   = 0;
+			pointer_trail_head  = 0;
+			pointer_trail_count = 0;
 		}
 	}
 	for (auto& candidate : window_candidates) {
@@ -16876,13 +16907,51 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 		// 菜单正在逐带绘制时，窗口可能还没登记完整；当前写入图就是最直接
 		// 的窗口证据。右侧正在写入的格子立即纳入恢复，顶部那一小条不用再
 		// 等下一批静止后才被覆盖，因此快速切窗也不会在顶边留下穿透。
+		//
+		// 例外：鼠标箭头不是窗口内容（最终由 draw_pointer_overlay 统一贴回）。
+		// 指针每移动一次，驱动或游戏就在旧位置恢复背景、在新位置画箭头，这些
+		// 写入同样落进 vga_write_accum；鼠标持续移动时累积图最多滞留
+		// WindowAccumMaxBatches 批（still 恒为 0），鼠标停下后累积图还会冻结
+		// 在拖尾上。若不排除，建筑内鼠标悬停右侧面板时，扫过的格子就会成片掉回
+		// 4 倍原图。这里把整个指针拖尾环（与累积图同生命周期，flush / 换场景
+		// 时同清）的指针框并集排除在 force_low 之外；当前驱动位置也一并核对，
+		// 覆盖上次合并之后鼠标又移动过的情况。
+		const auto ptr_box_covers_cell = [](const int px, const int py,
+		                                    const int cx0, const int cy) {
+			const int left = px - PointerBoxSlack;
+			const int top  = py - PointerBoxSlack;
+			return cx0 < left + PointerBoxWidth && cx0 + 8 > left &&
+			       cy >= top && cy < top + PointerBoxHeight;
+		};
+		uint16_t now_x = 0;
+		uint16_t now_y = 0;
+		const bool have_now = MOUSEDOS_GetCursorPosition(now_x, now_y);
 		for (int wy = 0; wy < WindowWriteRows; ++wy) {
 			const auto* row = vga_write_accum.data() + wy * WindowWriteColumns;
 			for (int wc = 0; wc < WindowWriteColumns; ++wc) {
 				if (row[wc] == 0 || wc * 8 < 440) {
 					continue;
 				}
-				fill_rect(force_low, wc * 8, wy, wc * 8 + 8, wy + 1, 1);
+				const int cx0 = wc * 8;
+				bool trail_covered = false;
+				for (uint32_t t = 0; t < pointer_trail_count; ++t) {
+					trail_covered = ptr_box_covers_cell(
+					        static_cast<int>(pointer_trail_ring[t].x),
+					        static_cast<int>(pointer_trail_ring[t].y),
+					        cx0, wy);
+					if (trail_covered) {
+						break;
+					}
+				}
+				if (!trail_covered && have_now &&
+				    ptr_box_covers_cell(static_cast<int>(now_x),
+				                        static_cast<int>(now_y), cx0, wy)) {
+					trail_covered = true;
+				}
+				if (trail_covered) {
+					continue;
+				}
+				fill_rect(force_low, cx0, wy, cx0 + 8, wy + 1, 1);
 			}
 		}
 	}

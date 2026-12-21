@@ -652,6 +652,25 @@ KAO/portraits/%03u.png      // u = entry，0..255
 
 `rect_is_overlay` / `RECTKEEP` 那一步**被撤回了**（`5251`）：它曾经用 50 像素的位移阈值把小矩形当"浮在窗口上的东西"保留，但海上场景每帧有大量像素在动，几十个位移就能造出一个矩形，于是它把海面判成浮层、把 HD 海面压回低清像素。撤回后改用"位移超过 64 像素才算窗口边缘"（`WindowBorderShift`）来区分。
 
+#### 指针拖尾把右侧高清面板拖回低清（2026-12-21）
+
+**问题**：港口建筑内（码头内景 `SCENES/graph-009`），鼠标悬停右侧高清面板时，面板沿指针扫过的路径回退 4 倍原像素；码头上不进入建筑时不发生。且回退会持续：鼠标停下后，回退块直到下一次画面写入才消失。
+
+**机制链**（静态坐实）：
+
+1. 建筑内的指针不是游戏画的，是 DOS 鼠标驱动模拟画的：鼠标每移动一次，`draw_cursor()`（`mouseif_dos_driver.cpp:759`）先在旧 16×16 位置逐像素 `restore_cursor_background_gfx()` 恢复背景（624 行），再 `INT10_PutPixel` 在新位置画箭头（877 行）。
+2. `INT10_PutPixel` 的 M_EGA / M_VGA 分支（`int10_put_pixel.cpp:163` / `178`）走 `mem_writeb(0xa0000+off)` → `VGA_UnchainedEGA_Handler::writeHandler` → `SEA2_HD_NoteVgaWrite` 钩子（`vga_memory.cpp:291`，HD 启用即常开），这些指针写入和窗口写入一样落进 `vga_write_accum`。
+3. 鼠标持续移动时每批都有新字节，`grew` 恒真、`still` 恒 0，accum 滞留至 `WindowAccumMaxBatches = 16` 批；鼠标停下后 `vga_write_dirty = false`，accum **冻结在拖尾上**（`still` 只在 dirty 块内递增），直到下一次写入才 flush——这就是"回退持续存在"的来历。
+4. 建筑内的 force_low 写入扫描（`window_restore_pixels`，`sea2_hd.cpp:16911-16956`）把 x≥440 的写入格全部标记低清回退 → 扫过的路径成片掉回 4 倍原图。码头场景走 `restore_whole_frame` 分支，不发生此问题。
+
+**修复**：指针排除升级为与 accum 生命周期对齐的**指针拖尾排除环**（`sea2_hd.cpp:5809-5819`）：
+
+- 每次把写入批并进累积图（`window_update`，`16405-16417`）时，记下当刻指针位置（`MOUSEDOS_GetCursorPosition`）进 `pointer_trail_ring`（容量 = `WindowAccumMaxBatches`，循环覆盖）；
+- 环与 accum 同生命周期：flush（`16430-16431`）、换场景（`13586-13587`）、模式重置（`7506-7507`）时同清；
+- force_low 扫描排除环内所有位置的指针框（36×40，`PointerBoxSlack` / `PointerBoxWidth` / `PointerBoxHeight`）并集，另核对一次当前驱动位置，覆盖上次合并之后鼠标又移动过的情况（`16926-16950`）。
+
+首版"当前帧 ∪ 上一帧"排除只覆盖 2 帧位置，拖尾可积 16 批，覆盖不足，被环取代。指针本体不受影响：最终显示由 `draw_pointer_overlay` 统一贴回（§9.4）。
+
 #### 候选接受的三条形状约束（2026-12-16）
 
 背景：选人画面左下角的地图装饰边框被误登记成窗口 `48,218 280x50`（`WINPASS … paper=21 ring=70 weak=37 by=+ring`）。地图边框纹理自带一圈"像边框"的环，纸色却很低，于是靠环证据混过了接受条件；`280x50` 这个宽高比 5.6 的宽扁形状也通过了形状核验。它一直 `VERIFY keep`（矩形内有真实的地图纸色），要点几次头像才失配消失。
@@ -695,7 +714,7 @@ KAO/portraits/%03u.png      // u = entry，0..255
 
 ### 9.4 指针
 
-指针是**游戏自己画进帧缓冲的**，本 mod 不接管 DOSBox 鼠标驱动，只做"识别 → 保留 → 最后贴回"。
+指针由游戏或 DOS 鼠标驱动画进帧缓冲，本 mod 不接管鼠标驱动，只做"识别 → 保留 → 最后贴回"。谁画的分场景：直贴场景（航海，`frame_used_direct_paste`）游戏隐藏 DOS 光标、自己画箭头，mod 按驱动位置用 `update_game_pointer` 差分整框贴回；其余场景（含建筑内）由 DOS 鼠标驱动画，mod 按 16×16 驱动掩码用 `note_pointer_pixel` 登记箭头本体（`sea2_hd.cpp:18336-18364`）。驱动的指针写入同样会落进 `vga_write_accum`，建筑内如何把它从窗口写入扫描里排除见 §9.3 的指针拖尾修复。
 
 常量（`sea2_hd.cpp:387-398`）：
 
@@ -1310,6 +1329,7 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 | 2026-12-16 | 修复码头主菜单（`graph-009` 内景，菜单框约 75×97）穿透并引入分场景 `WindowProfile`：建筑档放宽小窗口面积门与样式扫描窄纸面识别（辅以更硬的纸色/边框证据、窄块外扩 9px 包边框），默认档数值不变；所有识别函数统一读取当前 profile，不再散落 `scene_in_building` 阈值分支。同时撤掉事务所 `graph-012` 整体跳过 `draw_port_picture()` 的特例 | §9.3 |
 | 2026-12-17 | 码头菜单形状识别收敛：外框定位改为直接搜索多色实心条纹“边框带”（不再依赖左右竖边扩展，解决高亮条/光标重绘下窗口被截短）；`window_border_shape_ok()` 四边增加多色实心条纹带校验，拒绝二层界面中右侧面板重绘产生的 `477,101 157x237`、`480,200 152x144` 等假窗口；`window_restore_pixels()` 纸面补色按行主色判断，只对纸色主色行补洞，修复选中反色黑底行残影/穿透；`sea2_trace_event()` 批量刷盘并节流重复几何日志，缓解建筑内卡顿 | §9.3 |
 | 2026-12-21 | 修复是/否框压资料框时周边一圈高清穿透：环带救底图的关系位判据对资料框纸面/装饰外框等均匀色覆盖物恒为 (true, true)，参考底图同关系位像素过半，覆盖物像素被过半误放行并经 `frame_map_keep` 保留高清；`ring_base` 增加资料框外框固定矩形排除（`inside_profile_outer_frame`），并清理 `RINGCROW`/`RINGSKIP` 临时探针 | §10.3 |
+| 2026-12-21 | 修复港口建筑内鼠标悬停时右侧高清面板沿扫过路径回退低清：建筑内指针由 DOS 鼠标驱动绘制（`draw_cursor()` 旧位置恢复背景 + `INT10_PutPixel` 新位置画箭头），写入落进 `vga_write_accum`；鼠标持续移动时 accum 滞留至 16 批，停下后冻结在拖尾上，force_low 扫描把扫过路径全部标记回退。现加入与 accum 生命周期对齐的指针拖尾排除环（每批合并记录指针位置，flush / 换场景 / 模式重置同清，force_low 扫描排除环内指针框并集），取代覆盖不足的"当前 ∪ 上一帧"排除；同步修正 §9.4 指针绘制方表述 | §9.3、§9.4 |
 
 ### 16.1 存档结构（`sea2\KOUKAI2.DAT`）
 
