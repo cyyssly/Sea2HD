@@ -17959,11 +17959,17 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				if (!cell.pointer_hidden || !cell.verified || !cell.known) {
 					continue;
 				}
-				// 同行间距按整屏宽度算，不再卡固定 ±32 像素：主菜单这类界面字距
-				// 近 80 像素，五字一行跨度超过 320，小半径等于永远找不到邻居。
-				// 邻居必须这一帧真从像素里认出来，所以放宽半径只是让"同一行仍
-				// 在屏幕上"这个证据更容易成立，不会把别的界面的字带过来。
-				constexpr int LineEvidenceRadius = 400;
+				// 半径要盖住真实字距，又不能被别的界面借去当证据。主菜单这类
+				// 界面字距近 80 像素，±32 的小半径等于永远找不到邻居；但放到
+				// 整屏宽也不对：文字逐行整行重写，一行被改写时它自己的邻居会
+				// 一起消失，此时同一 y 上远距离“活着”的格只可能是别的界面恰好
+				// 同高的文字，不是这一行还在屏幕上的证据。码头建筑内开二级菜单
+				// 的残影就是这么来的：二级菜单列 x=240 与一级菜单行 y=120/144/
+				// 168 同高，dx=256/288 被 400 的半径当成“这一行还活着”的证据，
+				// 把已被二级菜单改写的一级菜单旧字重贴了回来，鼠标不动就一直
+				// 残留。指针一次至多盖住相邻一两格，真正的同行邻居离被盖的格
+				// 不超过两倍字距（字距 ~80 时约 160），取 160。
+				constexpr int LineEvidenceRadius = 160;
 				bool line_alive = false;
 				for (const auto& other : text_cells) {
 					const int dx = static_cast<int>(other.x) -
