@@ -18334,6 +18334,17 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				                             cell.background, cell.ink, true,
 				                             &stamp_count);
 			}
+			// 这一格画定之后，矩形内该显示的内容已全部落进合成缓冲：HD 笔画、
+			// keep 里的异色像素（箭头、对话框）按 4 倍原样贴回、指针还原。
+			// 底图面板那一遍却把指针方框内"与面板参考图不同"的像素一律登记成
+			// 箭头候选——数字自身的墨色/纸色同样过不了归属判定，也被登记，
+			// 合成末尾 draw_pointer_overlay 再把它们 4 倍盖回 HD 数字上，光标
+			// 旁便出现一圈原图碎片。整格画定后撤掉它矩形内的登记（与整块美术
+			// 落地时 clear_pointer_notes 的同一套做法）；格外的箭头登记不受
+			// 影响，仍由指针层贴回最上层。
+			clear_pointer_notes(static_cast<int>(cell.x),
+			                    static_cast<int>(cell.y) + ContentYOffset,
+			                    AsciiGlyphWidth, AsciiGlyphHeight);
 		}
 	}
 	// 第三层：是/否选择框。它压在所有对话框/窗口/立绘/文字之上，只让最后
