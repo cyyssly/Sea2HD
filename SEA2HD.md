@@ -746,6 +746,24 @@ ca75812（是/否框修复）引入"指针藏格重贴"机制：整格被指针�
 
 相关阈值与函数：`WindowProfile.small_panel_paper_min_percent = 55`、`WindowProfile.small_panel_border_mismatch_percent = 40`、`WindowSmallPanelHiddenFrames = 180`、`window_small_panel_size()`（与 `WindowSmallPanelSizes` 共用同一张白名单）。
 
+### 9.3.2 建筑内菜单收起残影与退出建筑转场低清闪烁（2026-12-27）
+
+现象与根因：建筑内菜单（码头菜单）收起后，游戏在原矩形留下暗色残像素、脏矩形优化不再重画亮底图；第 2 层 `window_restore_pixels` 按"src≠参考→写回"忠实复刻残影，露出区就是暗的低清残像。另有两个叠加情形：
+
+- **退出建筑转场期**：内景 miss 计数期间游戏正整屏重画菜单露出的底图，这批像素与自举参考短暂失配，第 1 层 `draw_frame_picture` 会把这一格当覆盖物保持低清。保高清掩码只拦第 2 层写回、拦不住第 1 层不画。
+- **会话框收起**：游戏把港口整屏批量写回，旧窗口尚在、`vga_write_accum` 覆盖右面板，force_low 的 marker 1 让 `forced` 跳过 `same_reference` / `map_keep`；只有 `frame_hd_art` 能在强制写回之后保住第 1 层画好的高清面板标签（数值格 belongs 不成立，仍按原流程走数字管线）。
+
+对策（全部限定在窗口管线内）：
+
+| 机制 | 常量 / 字段 | 行为 |
+| --- | --- | --- |
+| 保高清掩码 | `Sea2MenuKeepMaskFrames = 30`、`MaxKeepMasks = 32`、`KeepMaskRect` | 建筑内菜单 drop（或形状核验首个失败帧）后把原矩形外扩 `WindowOcclusionMargin` 登记；生效期间第 2 层对掩码内非 forced 像素跳过写回，保留第 1 层高清。只在 `scene_in_building` 登记；黑屏换场景（`drop_scene_text_state` / `SEA2_HD_ClearProgram` / `SEA2_HD_SetMode`）整体丢弃。已有未到期掩码完整覆盖本矩形时只刷新到期时间，列表满先回收已到期项 |
+| 形状失败排除 | `WindowRect::shape_failed` | 四边雕刻纹形状核验首个失败帧即置位，窗口被排除出 force_low：颜色核验还在"救回"的宽限帧里不再无条件写回低清像素。形状核验通过即清除（误报时下一帧自愈）；drop 时登记掩码兜底并刷新到期 |
+| 转场盖章 | `scene_exit_hd_force_frame` | 内景 miss 计数期间（含触发翻转的那一帧）盖为当前帧号；第 1 层在掩码矩形内无条件视同窗口直接画高清，盖过失配窗口。透明格仍先行跳过，指针登记与底图记账不受影响 |
+| 框体 hd_art 登记 | `frame_hd_art` | 港口整屏框体（`sea2_scene == Port`）登记 `frame_map_keep` 时并行登记 `frame_hd_art`：整屏恢复模式下第 2 层忽略 `frame_map_keep`，面板重绘像素会被写回低清盖掉第 1 层高清。hd_art 判定线对强制区像素同样生效（条件已排除注册窗口与对话框纸面，菜单不受影响） |
+
+诊断（临时取证，定案后回收，见 §15.2）：第 1 层把"跳过、保持游戏低清"的像素按 16×16 块聚合（`LOWRES` / `LOWRESB`，每块同时记 in_window / belongs 命中数），belongs 失败样本另存 `BELFAIL`；建筑期 dirty 帧由 `PANELDIAG` 输出面板矩形内 fall 的掩码内/外分布；`INTDIAG` 在建筑内 dirty 帧输出退出状态（miss / 探矩形覆盖 / 盖章年龄 / 锁定 / 掩码数 / 翻转）。第 2 层输出写回块分布与 src/ref 抽样（`REST` / `RESTB` / `RESTPIX`），`RESTD` 输出恢复包围盒与真正写回低清的像素数。`frame_writes_seen` 是 `window_update` 并进累积图并清 dirty 之前的帧级快照，供诊断门控识别"转场重画帧"——绘制/恢复阶段到达时 `vga_write_dirty` 恒为 false。
+
 ### 9.4 指针
 
 指针由游戏或 DOS 鼠标驱动画进帧缓冲，本 mod 不接管鼠标驱动，只做"识别 → 保留 → 最后贴回"。谁画的分场景：直贴场景（航海，`frame_used_direct_paste`）游戏隐藏 DOS 光标、自己画箭头，mod 按驱动位置用 `update_game_pointer` 差分整框贴回；其余场景（含建筑内）由 DOS 鼠标驱动画，mod 按 16×16 驱动掩码用 `note_pointer_pixel` 登记箭头本体（`sea2_hd.cpp:18336-18364`）。驱动的指针写入同样会落进 `vga_write_accum`，建筑内如何把它从窗口写入扫描里排除见 §9.3 的指针拖尾修复。
@@ -1304,6 +1322,7 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 - PORTMAP 约 20 个函数 + 常量群编译进二进制但永不执行（§11.1）。
 - 部署根有大量 `.bak` 文件与诊断 `.txt` / `.log` 转储（§13.4），按 §14.10 的纪律应清掉。
 - `ASCIISKIP` / `ASCIICNT` 探针（§6.3，`ascii_skip_trace`）是定位读档界面数字掉低清时加的临时取证，问题已修复；与窗口识别埋点一并保留，清理时同批处理。
+- `LOWRES` / `LOWRESB` / `BELFAIL` / `PANELDIAG` / `INTDIAG` / `REST` / `RESTB` / `RESTPIX` / `RESTD` 与 `frame_writes_seen` 快照（§9.3.2）是定位建筑内菜单收起残影、退出建筑转场闪烁时加的临时取证，问题定案后同批回收。
 
 ### 15.3 未修完的已知缺陷
 
@@ -1368,6 +1387,7 @@ MSVC 环境：VS BuildTools + `Enter-VsDevShell x64`，且 **`$env:CL='/utf-8'` 
 | 2026-12-22 | 撤销 `ASCIIPTR` 对建筑内数字悬停"高清+原图叠加"的取证裁决：26414 行 trace、1460 条覆盖格事件（F375-F934，11 个数字格）曾裁决框内异色像素全部为箭头本体，但探针只按颜色分类源像素，把数字自身的墨/纸色像素（strict 类）当"干净"放行，没有度量登记/贴回管线本身；用户实机复验症状仍在，定位错误。`reason=4` 豁免评估后保留（症状真实、与 reason=5/循环一原则一致、不触发时零副作用） | §6.3 |
 | 2026-12-22 | 修复建筑内数字悬停时 HD 数字上叠加原图像素：`OVLP`/`OVLPK` 取证（669 条格事件，reg>0 的 300 条全部 cov=1；被登记像素只有数字的墨/纸色 f3e3d2/000000）证实面板路径 `map_belongs` 判据把数字自身像素误登记为"箭头本体"，合成末尾 `draw_pointer_overlay` 再按 4× 盖回 HD 数字上；整格画定后 `clear_pointer_notes` 撤销该格矩形内登记（与 GRAPH 层 `12647` / 是/否框 `13135` 同一套做法）。OVLP/OVLPK 临时探针移除，部署正式构建；用户实机复验通过 | §6.3 |
 | 2026-12-22 | 修复码头建筑内开二级菜单后一级菜单文字残留（鼠标不动一直残留、移开才消失）：一级菜单格被二级菜单整格改写（trace：F1267 起 `rows=0`、`PART fail=17`，`PARTFOREIGN` 见二级菜单墨色像素），点击后鼠标未动、`pointer_reaches` 对六格为真 → 豁免标记 `pointer_hidden`（misses 不累加、`verified` 恒真）；二级菜单列 x=240 与一级菜单行同高，dx=256/288 被 `LineEvidenceRadius=400` 借作行证据，把旧字每帧重贴。现半径收紧为 160（指针至多盖相邻一两格，最近活邻居 ≤2 倍字距；ca75812 合法场景最近邻居 ≤1 倍字距，裕量两倍），跨界面同高格不再被当证据 | §6.2 |
+| 2026-12-27 | 修复建筑内菜单收起后暗色残影与退出建筑转场低清闪烁：形状核验（四边雕刻纹）首个失败帧即置 `shape_failed` 并排除出 force_low、立刻登记保高清掩码（30 帧、第 2 层掩码内非 forced 跳过写回、换场景整体丢弃）；内景 miss 期间盖 `scene_exit_hd_force_frame` 转场章，第 1 层掩码区无条件画高清盖过失配窗口；港口整屏框体登记 `frame_map_keep` 时并行登记 `frame_hd_art`，保住强制写回后的高清面板标签；加 LOWRES/BELFAIL/PANELDIAG/INTDIAG/REST*/RESTD 临时诊断 | §9.3.2、§15.2 |
 
 ### 16.1 存档结构（`sea2\KOUKAI2.DAT`）
 

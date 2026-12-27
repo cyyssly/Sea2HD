@@ -1668,6 +1668,12 @@ bool screen_has_been_lit  = false;
 int scene_switch_cooldown = 0;
 // 建筑内连续多少帧没认出内景：连续几帧就说明已经离开建筑。
 int interior_miss_frames = 0;
+// 退出建筑转场帧章：内景 miss 计数期间（含触发翻转的那一帧）盖为当前帧号。
+// 转场里游戏正整屏重画菜单露出的底图，这批像素与自举参考短暂失配，第1层
+// 会误判成覆盖物而保持低清；保高清掩码只拦第2层写回、拦不住第1层不画。
+// 第1层据此章在掩码矩形内无条件画高清，盖过失配窗口。初值为不可能的
+// 帧号，未盖章时永不等于当前帧。
+unsigned long long scene_exit_hd_force_frame = ~0ull;
 
 // The character selection screen is over: its commands are dropped for good, so
 // nothing of that screen can be painted over the next one. The game re-adds the
@@ -5797,6 +5803,10 @@ bool sea2_hd_vga_write_trace = false;
 
 std::array<uint8_t, WindowWriteBytes> vga_write_planes = {};
 bool vga_write_dirty = false;
+// 诊断构建（定案后回收）：写入状态的帧级快照。vga_write_dirty 在
+// window_update 里就会被并进累积图后清掉，绘制/恢复阶段到达时恒为
+// false；诊断门控靠这个快照识别"转场重画帧"（FRAME 事件 dirty=1 的帧）。
+bool frame_writes_seen = false;
 // 一扇窗口常常分很多批画完：人物属性面板一次只刷 8 行高的横带，单批永远
 // 凑不出窗口要求的 48 行，于是整块界面从来没被登记过。这里把最近几批写入
 // 叠在同一张图上，整块界面就能一次成形。连续若干批没有新字节、或累积到上限
@@ -5845,6 +5855,12 @@ struct WindowRect {
 	// 判成"边框不符"，窗口被 WINDROP 后高清面板立刻穿透对话框。
 	std::array<uint8_t, WindowBorderSamples> signature_known = {};
 	uint8_t lost_frames   = 0;
+	// 形状核验（四边雕刻纹）失败、且尚未被后续核验通过清除：菜单正在收起。
+	// 置位期间窗口被排除出 force_low（不再无条件写回低清像素），与"保高清"
+	// 掩码配合消除颜色核验宽限期的低清闪烁。形状核验只在建筑内运行
+	//（profile 的 border_ring_side_min_percent > 0），此标志也不会在建筑外
+	// 置位。
+	bool shape_failed = false;
 	uint16_t hidden_frames = 0;
 	// 上一帧"这块写入到底是不是压在框体上的窗口"的判定结果（1=遮挡）。
 	// 只在源帧与窗口集合都没变时复用，省掉下一帧重新逐点扫描整块矩形。
@@ -5854,6 +5870,83 @@ struct WindowRect {
 std::array<WindowRect, MaxWindows> window_rects = {};
 size_t window_rect_count = 0;
 uint32_t window_order = 0;
+
+// ---- 建筑内菜单"保高清"掩码 ----
+// 建筑内菜单 drop 之后，游戏帧缓冲在该矩形留下暗色残像素，脏矩形优化不再
+// 重画亮底图；第2层按"src≠ref→写回"忠实复刻残影，露出区就是暗的低清残像。
+// 掩码生效期间，第2层对掩码矩形内非 forced 像素跳过写回，保留第1层高清
+// 底图。掩码只在 scene_in_building 为真时登记，寿命 Sea2MenuKeepMaskFrames
+// 帧，黑屏换场景时整体丢弃。
+constexpr unsigned long long Sea2MenuKeepMaskFrames = 30;
+constexpr size_t MaxKeepMasks = 32;
+struct KeepMaskRect {
+	int x0 = 0;
+	int y0 = 0;
+	int x1 = 0;
+	int y1 = 0;
+	unsigned long long expire_frame = 0;
+};
+std::array<KeepMaskRect, MaxKeepMasks> keep_masks = {};
+size_t keep_mask_count = 0;
+
+// 登记一块"保高清"掩码：矩形向外扩 WindowOcclusionMargin（菜单雕刻边框
+// 及外圈一两个像素也可能带残影），裁剪到屏内，Sea2MenuKeepMaskFrames 帧
+// 后到期。已有未到期掩码完整覆盖本矩形时只刷新其到期时间（同一菜单的
+// 提前登记与 drop 兜底登记、小块菜单完全落在大块菜单矩形内，都不重复
+// 占位）。列表满时先回收已到期掩码，仍满则放弃新掩码（宁可漏不可溢出）。
+void keep_mask_push(int x0, int y0, int x1, int y1)
+{
+	x0 = std::max(0, x0 - WindowOcclusionMargin);
+	y0 = std::max(0, y0 - WindowOcclusionMargin);
+	x1 = std::min(VgaWidth, x1 + WindowOcclusionMargin);
+	y1 = std::min(VgaHeight, y1 + WindowOcclusionMargin);
+	for (size_t i = 0; i < keep_mask_count; ++i) {
+		auto& old = keep_masks[i];
+		if (sea2_hd_frame_index >= old.expire_frame) {
+			continue;
+		}
+		if (old.x0 <= x0 && old.y0 <= y0 && old.x1 >= x1 &&
+		    old.y1 >= y1) {
+			old.expire_frame =
+			    sea2_hd_frame_index + Sea2MenuKeepMaskFrames;
+			return;
+		}
+	}
+	if (keep_mask_count >= MaxKeepMasks) {
+		size_t compacted = 0;
+		for (size_t i = 0; i < keep_mask_count; ++i) {
+			if (sea2_hd_frame_index < keep_masks[i].expire_frame) {
+				keep_masks[compacted++] = keep_masks[i];
+			}
+		}
+		keep_mask_count = compacted;
+	}
+	if (keep_mask_count >= MaxKeepMasks) {
+		return;
+	}
+	auto& mask = keep_masks[keep_mask_count++];
+	mask.x0           = x0;
+	mask.y0           = y0;
+	mask.x1           = x1;
+	mask.y1           = y1;
+	mask.expire_frame = sea2_hd_frame_index + Sea2MenuKeepMaskFrames;
+}
+
+// 像素是否落在未到期掩码矩形内。列表为空时立即返回，第2层逐像素调用的
+// 开销可以忽略。
+bool keep_mask_active_at(int x, int y)
+{
+	for (size_t i = 0; i < keep_mask_count; ++i) {
+		const auto& mask = keep_masks[i];
+		if (sea2_hd_frame_index >= mask.expire_frame) {
+			continue;
+		}
+		if (x >= mask.x0 && x < mask.x1 && y >= mask.y0 && y < mask.y1) {
+			return true;
+		}
+	}
+	return false;
+}
 
 // 整屏框体（港口 / 航海 / 建筑）最近一次被重绘时所在的写入批次。更早批次
 // 的窗口已经被这次重绘盖掉，不再当作遮挡；同一批里的窗口是框体之后画的，
@@ -7492,6 +7585,7 @@ void SEA2_HD_SetMode(const std::string& mode, const std::string& assets_path)
 	if (!hd_enabled) {
 		window_rect_count = 0;
 		window_order      = 0;
+		keep_mask_count   = 0;
 		frame_base_batch  = 0;
 		frame_base_known  = false;
 		window_occludes_valid = false;
@@ -11256,6 +11350,41 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 	const bool have_paper_mask =
 	        profile_paper_mask.size() ==
 	        static_cast<size_t>(VgaWidth) * VgaHeight;
+	// 诊断插桩（仅 trace 开启时输出）：把"第1层跳过、保持游戏低清"的像素
+	// 按 16x16 块聚合定位露出的低清区域；每块同时记 in_window / belongs 命中
+	// 数，用于判断是 candidate_mask 缺失（win 低）还是参考图对不上（bel 低）。
+	// 逐像素的 belongs 失败样本另存 BELFAIL 环，供离线复算判定。
+	constexpr int LowResBlockW = VgaWidth / 16;
+	constexpr int LowResBlockH = VgaHeight / 16;
+	std::array<uint16_t, LowResBlockW * LowResBlockH> lowres_fall = {};
+	std::array<uint16_t, LowResBlockW * LowResBlockH> lowres_win  = {};
+	std::array<uint16_t, LowResBlockW * LowResBlockH> lowres_bel  = {};
+	std::array<uint16_t, LowResBlockW * LowResBlockH> lowres_tr   = {};
+	struct LowResFailSample {
+		int sx = 0;
+		int sy = 0;
+		int cls = 0;
+		uint32_t color = 0;
+		uint32_t ref   = 0;
+		uint16_t run   = 0;
+	};
+	static constexpr int LowResFailCap = 64;
+	std::array<LowResFailSample, LowResFailCap> lowres_fails = {};
+	int lowres_fail_count = 0;
+	// 诊断门控：港口非建筑帧照旧；建筑期仅在 dirty 帧（转场重画）打开，
+	// 照亮"退出建筑转场期面板区 fall 分布"盲区（诊断构建，定案后回收）。
+	// dirty 判定用帧级快照 frame_writes_seen：vga_write_dirty 在
+	// window_update 里已被清掉。
+	const bool lowres_diag  = art.masked && sea2_scene == Sea2Scene::Port &&
+	                          (!scene_in_building || frame_writes_seen);
+	// PANELDIAG 诊断（定案后回收）：建筑期 dirty 帧，port 框对面板矩形
+	// （x484–639 y111–334，按 port.png 实测）分保高清掩码内/外统计 fall，
+	// 量化退出转场残留的"核心 vs 暴露带"分布。
+	const bool panel_diag =
+	        lowres_diag && art.folder == "FRAMES" && art.name == "port" &&
+	        scene_in_building;
+	int panel_diag_in_mask  = 0;
+	int panel_diag_out_mask = 0;
 	for (int y = 0; y < height; ++y) {
 		const auto* crow = art.cell_opaque.data() +
 		                   static_cast<size_t>(y) * width;
@@ -11309,13 +11438,33 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 		             art.x * HdScale;
 		for (int x = 0; x < width; ++x) {
 			const auto index = static_cast<size_t>(y) * width + x;
-			const bool in_window = window_mask[index] != 0 ||
-			                       candidate_mask[index] != 0;
-			// 只有"已经登记成窗口"的矩形才禁止记账成底图；候选不算。
-			const bool in_registered_window = window_mask[index] != 0;
 			const int sx = art.x + x;
 			const int sy = art.y + y;
+			// 退出建筑转场（内景 miss 期间）：游戏正重画菜单露出的底图，参考
+			// 匹配短暂失配，下面会把这一格当覆盖物保持低清。保高清掩码矩形内
+			// 此时无条件视同窗口，直接画高清，盖过失配窗口；透明格仍在下方
+			// 先行跳过，指针登记与底图记账不受影响。
+			const bool exit_hd_force =
+			        scene_exit_hd_force_frame == sea2_hd_frame_index &&
+			        keep_mask_active_at(sx, sy);
+			const bool in_window = window_mask[index] != 0 ||
+			                       candidate_mask[index] != 0 ||
+			                       exit_hd_force;
+			// 只有"已经登记成窗口"的矩形才禁止记账成底图；候选不算。
+			const bool in_registered_window = window_mask[index] != 0;
+			// 诊断块索引：16x16 屏幕像素一格；只在港口整屏诊断时计算。
+			const int blk =
+			    lowres_diag && sx >= 0 && sx < VgaWidth && sy >= 0 &&
+			        sy < VgaHeight
+			        ? (sy / 16) * LowResBlockW + sx / 16
+			        : -1;
+			if (blk >= 0 && in_window) {
+				++lowres_win[blk];
+			}
 			if (crow[x] < HdScale * HdScale / 2) {
+				if (blk >= 0) {
+					++lowres_tr[blk];
+				}
 				continue;  // 素材本身透明的格子
 			}
 			// 第3/4层占位格：上层会整块盖掉，这里不做任何归属判定，
@@ -11336,6 +11485,9 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					const bool map_belongs =
 					        belongs(cls[x], srow[x] & 0x00ffffffu,
 					                run_row[x], lrow[x] & 0x00ffffffu);
+					if (blk >= 0 && map_belongs) {
+						++lowres_bel[blk];
+					}
 					// 窗口内的像素一律不登记：窗口是游戏自己画上去的内容，谁盖住
 					// 谁由第2层 window_restore_pixels() 决定。对话框纸色、菜单底色
 					// 常常正好等于底图的某个颜色类，若在这里登记成"底图本身"，
@@ -11352,6 +11504,23 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					    sx < VgaWidth && sy >= 0 && sy < VgaHeight) {
 						frame_map_keep[static_cast<size_t>(sy) * VgaWidth +
 						               sx] = 1;
+						// 港口整屏框体：整屏恢复模式下第2层忽略 frame_map_keep
+						// （见 window_restore_pixels），面板重绘像素严格不等于
+						// 一次性自举参考图就会被写回低清、盖掉第1层高清——退出
+						// 建筑后的残留。内景美术同情形靠 frame_hd_art 保护
+						// （见 draw_scene_picture），框体此前漏登记。这里并行
+						// 登记：hd_art 判定线对强制区像素同样生效，条件已排除
+						// 注册窗口与对话框纸面，菜单不受影响。
+						// 建筑内同样登记：会话框收起时游戏会把港口整屏批量写回，
+						// 旧窗口尚在、vga_write_accum 覆盖右面板，force_low 的
+						// marker 1 会让 forced 跳过 same_reference/map_keep，只有
+						// frame_hd_art 能在强制写回之后保住第1层画好的高清面板
+						// 标签（数值格 belongs 不成立，仍按原流程走数字管线）。
+						if (sea2_scene == Sea2Scene::Port) {
+							frame_hd_art[static_cast<size_t>(sy) *
+							             VgaWidth +
+							             sx] = 1;
+						}
 					}
 					// 指针只在此登记候选像素，不参与本函数的遮挡与叠加判定，
 					// 合成最后统一由 draw_pointer_overlay() 覆盖到最上层。
@@ -11395,6 +11564,36 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 						if (!ring_base &&
 						    !(in_portrait_frame_ring(sx, sy) &&
 						      !is_overlay_color(color))) {
+							// 诊断：这一格保持游戏低清像素。记块计数，并抽样
+							// 保存 belongs 判定输入，供离线复算为什么没通过。
+							// 指针像素必然不属于底图，不占样本名额。
+							if (blk >= 0) {
+								++lowres_fall[blk];
+								// PANELDIAG（定案后回收）：面板矩形内 fall 的
+								// 掩码内/外分布，量化退出转场残留的"核心 vs
+								// 暴露带"。
+								if (panel_diag && sx >= 484 && sx <= 639 &&
+								    sy >= 111 && sy <= 334) {
+									if (keep_mask_active_at(sx, sy)) {
+										++panel_diag_in_mask;
+									} else {
+										++panel_diag_out_mask;
+									}
+								}
+								const bool fail_is_pointer =
+								        pointer_over_picture &&
+								        pointer.inside_draw(sx, sy);
+								if (!fail_is_pointer &&
+								    lowres_fail_count < LowResFailCap) {
+									lowres_fails[lowres_fail_count++] = {
+									    sx,
+									    sy,
+									    static_cast<int>(cls[x]),
+									    color,
+									    lrow[x] & 0x00ffffffu,
+									    run_row[x]};
+								}
+							}
 							continue;
 						}
 					}
@@ -11414,6 +11613,64 @@ void draw_frame_picture(ScenePictureArt& art, const uint32_t* source,
 					}
 				}
 			}
+		}
+	}
+	// 诊断输出：低清块分布（16x16 块，坐标是屏幕像素原点）+ 每块门控命中
+	// 计数。fall>0 的块才会打印；win 高 fall 高说明候选/窗口在场仍掉低清
+	// （被上层覆写），win=0 fall 高说明 mask 缺席且 belongs 失败（参考图
+	// 对不上重画像素）。BELFAIL 给失败像素的完整判定输入。
+	if (lowres_diag) {
+		int total_fall = 0;
+		int total_win  = 0;
+		int total_bel  = 0;
+		int total_tr   = 0;
+		for (auto i = 0; i < LowResBlockW * LowResBlockH; ++i) {
+			total_fall += lowres_fall[i];
+			total_win  += lowres_win[i];
+			total_bel  += lowres_bel[i];
+			total_tr   += lowres_tr[i];
+		}
+		sea2_trace_event("LOWRES total fall=%d win=%d bel=%d tr=%d fails=%d",
+		                 total_fall, total_win, total_bel, total_tr,
+		                 lowres_fail_count);
+		int blocks_printed = 0;
+		int blocks_total   = 0;
+		for (auto by = 0; by < LowResBlockH; ++by) {
+			for (auto bx = 0; bx < LowResBlockW; ++bx) {
+				const auto i = by * LowResBlockW + bx;
+				if (lowres_fall[i] == 0) {
+					continue;
+				}
+				++blocks_total;
+				if (blocks_printed >= 64) {
+					continue;
+				}
+				++blocks_printed;
+				sea2_trace_event(
+				    "LOWRESB %d,%d fall=%u win=%u bel=%u tr=%u",
+				    bx * 16, by * 16,
+				    static_cast<unsigned>(lowres_fall[i]),
+				    static_cast<unsigned>(lowres_win[i]),
+				    static_cast<unsigned>(lowres_bel[i]),
+				    static_cast<unsigned>(lowres_tr[i]));
+			}
+		}
+		if (blocks_total > blocks_printed) {
+			sea2_trace_event("LOWRES blocks_truncated=%d/%d",
+			                 blocks_printed, blocks_total);
+		}
+		for (auto i = 0; i < lowres_fail_count; ++i) {
+			const auto& f = lowres_fails[i];
+			sea2_trace_event(
+			    "BELFAIL %d,%d cls=%d scr=%06x ref=%06x run=%u",
+			    f.sx, f.sy, f.cls,
+			    static_cast<unsigned>(f.color),
+			    static_cast<unsigned>(f.ref),
+			    static_cast<unsigned>(f.run));
+		}
+		if (panel_diag) {
+			sea2_trace_event("PANELDIAG in=%d out=%d",
+			                 panel_diag_in_mask, panel_diag_out_mask);
 		}
 	}
 }
@@ -11970,6 +12227,33 @@ void draw_scene_interior_pictures(const uint32_t* source,
                                   uint32_t* destination,
                                   const int destination_stride)
 {
+	// INTDIAG 诊断（定案后回收）：建筑内 dirty 帧（转场重画）在本函数的
+	// 两个出口各打一行：内景 miss 数、探矩形是否被窗口盖住、退出转场章
+	// 龄（-1=从未盖章，0=本帧刚盖）、锁定状态、未到期保高清掩码数、
+	// 本帧是否发生建筑翻转。
+	const bool intdiag = frame_writes_seen && scene_in_building;
+	const auto intdiag_dump = [&]() {
+		if (!intdiag) {
+			return;
+		}
+		int active_masks = 0;
+		for (size_t i = 0; i < keep_mask_count; ++i) {
+			if (sea2_hd_frame_index < keep_masks[i].expire_frame) {
+				++active_masks;
+			}
+		}
+		const int force_age =
+		        scene_exit_hd_force_frame == ~0ull
+		            ? -1
+		            : static_cast<int>(sea2_hd_frame_index -
+		                              scene_exit_hd_force_frame);
+		sea2_trace_event(
+		    "INTDIAG miss=%d probe_covered=%d force_age=%d locked=%d "
+		    "masks=%d flipped=%d",
+		    interior_miss_frames, window_covers_scene_probe() ? 1 : 0,
+		    force_age, building_locked_interior.art != nullptr ? 1 : 0,
+		    active_masks, intdiag && !scene_in_building ? 1 : 0);
+	};
 	// 建筑内是港口的子场景：只有港口，或者刚从港口黑屏淡入的识别期，
 	// 才可能看到内景。读档界面、主菜单等其它画面偶尔也能拼出某张内景，
 	// 一律不认。
@@ -12009,6 +12293,7 @@ void draw_scene_interior_pictures(const uint32_t* source,
 		if (!scene_probe_pending && building_probe_frames > 0) {
 			--building_probe_frames;
 		}
+		intdiag_dump();
 		return;
 	}
 	const auto text = building_text_snapshot();
@@ -12050,6 +12335,9 @@ void draw_scene_interior_pictures(const uint32_t* source,
 			interior_miss_frames = 0;
 		} else {
 			++interior_miss_frames;
+			// 转场期盖章：miss 帧里第1层对保高清掩码区无条件画高清。触发
+			// 翻转的帧与第 3 次 miss 递增同帧，章已盖好，无需单独再盖。
+			scene_exit_hd_force_frame = sea2_hd_frame_index;
 		}
 		// 露在明面上还连续几帧认不出，才当作离开了建筑；随后再给内景一段
 		// 重新命中的机会，避免一次遮挡/重绘就让建筑内景永久失效。
@@ -12070,6 +12358,7 @@ void draw_scene_interior_pictures(const uint32_t* source,
 	if (!scene_in_building && !scene_probe_pending && building_probe_frames > 0) {
 		--building_probe_frames;
 	}
+	intdiag_dump();
 }
 
 // ---------------------------------------------------------------
@@ -13468,6 +13757,8 @@ void SEA2_HD_ClearProgram()
 	text_cells.clear();
 	ascii_cells.clear();
 	pending_glyph_record = 0;
+	// 建筑内菜单"保高清"掩码随程序状态一起作废。
+	keep_mask_count = 0;
 	if (hd_enabled) {
 		LOG_MSG("SEA2HD: glyph bitmaps indexed %u; text cells %u, misses %u",
 		        glyph_index_used,
@@ -13574,6 +13865,8 @@ void drop_scene_text_state()
 	blit_order       = 0;
 	window_rect_count = 0;
 	window_order      = 0;
+	// 建筑内菜单"保高清"掩码同样随场景作废：新场景从头重画。
+	keep_mask_count = 0;
 	for (auto& candidate : window_candidates) {
 		candidate = {};
 	}
@@ -14333,6 +14626,7 @@ void window_register(const int x, const int y, const int width,
 	// 误登记的块每帧重采签名，window_verify 永远删不掉它。
 	if (!existing) {
 		target->lost_frames = 0;
+		target->shape_failed = false;
 	}
 	target->hidden_frames = 0;
 	sea2_trace_event("REGISTER %s %d,%d %dx%d order=%u batch=%u",
@@ -16099,18 +16393,44 @@ void window_verify(const uint32_t* source, const int source_width,
 		// 会有调色板轮换/动画，颜色签名会周期失配导致菜单几秒后被误删；
 		// 形状（四边雕刻纹连续性）不受颜色变化影响。菜单关闭后原位置变成
 		// 面板文字/纸面，四边形状检查失败，仍会正常进入下面的丢失流程。
-		if (!small_panel && wp.border_ring_side_min_percent > 0 &&
+		const bool shape_check_applies =
+		        !small_panel && wp.border_ring_side_min_percent > 0;
+		if (shape_check_applies &&
 		    window_border_shape_ok(source, source_width, source_height,
 		                           window.x, window.y, window.width,
 		                           window.height, wp.border_ring_band,
 		                           wp.border_ring_side_min_percent)) {
 			window.lost_frames = 0;
+			// 形状核验通过：窗口还在，清除"形状失败"排除标志，下一帧起
+			// 恢复进 force_low（误报时菜单区下一帧即自愈）。
+			window.shape_failed = false;
 			sea2_trace_event(
 			        "VERIFY keep-shape %d,%d %dx%d exp=%d mism=%d paper=%d/%d",
 			        window.x, window.y, window.width, window.height, exposed,
 			        mismatched, paper_hits, paper_samples);
 			window_rects[kept++] = window;
 			continue;
+		}
+		if (shape_check_applies) {
+			// 形状核验失败：四边雕刻边框已经没了，是菜单收起的确证，不再
+			// 等颜色核验攒满 lost_frames 才 drop。立刻做两件事，配合消除
+			// 宽限期的低清底图闪烁：
+			// 1) shape_failed —— 本帧起窗口被排除出 force_low（见
+			//    window_restore_pixels），颜色核验还在"救回"的宽限帧里
+			//    不再无条件写回低清像素；
+			// 2) 首个失败帧立即登记"保高清"掩码（不等 drop），矩形内的
+			//    残像素从此不被第2层复刻。后续失败帧不重复推送（掩码还在
+			//    生效），drop 时的登记保留作兜底并刷新到期时间。
+			const bool first_failure = !window.shape_failed;
+			window.shape_failed = true;
+			if (scene_in_building && first_failure) {
+				keep_mask_push(window.x, window.y,
+				               window.x + window.width,
+				               window.y + window.height);
+				sea2_trace_event("KEEPMASK early %d,%d %dx%d n=%zu",
+				                 window.x, window.y, window.width,
+				                 window.height, keep_mask_count);
+			}
 		}
 		const int mismatch_limit =
 		        small_panel ? wp.small_panel_border_mismatch_percent
@@ -16125,6 +16445,18 @@ void window_verify(const uint32_t* source, const int source_width,
 				        "VERIFY drop border %d,%d %dx%d mismatch=%d/%d limit=%d",
 				        window.x, window.y, window.width, window.height,
 				        mismatched, exposed, mismatch_limit);
+				// 建筑内菜单 drop 之后游戏会在原矩形留下暗色残像素、且不再重画
+				// 亮底图：把原菜单矩形登记进"保高清"掩码，之后 Sea2MenuKeepMaskFrames
+				// 帧内第2层对掩码内非 forced 像素跳过写回，露出区不再显示暗的
+				// 低清残像。建筑外（scene_in_building==false）不登记。
+				if (scene_in_building) {
+					keep_mask_push(window.x, window.y,
+					               window.x + window.width,
+					               window.y + window.height);
+					sea2_trace_event("KEEPMASK push %d,%d %dx%d n=%zu",
+					                 window.x, window.y, window.width,
+					                 window.height, keep_mask_count);
+				}
 				continue;
 			}
 		} else {
@@ -16367,6 +16699,9 @@ void window_frame_diff_candidates(const uint32_t* source,
 void window_update(const uint32_t* source, const int source_width,
                    const int source_height)
 {
+	// 诊断构建（定案后回收）：在并进累积图并清 dirty 之前快照，
+	// 供绘制/恢复阶段识别本帧转场重画（诊断门控）。
+	frame_writes_seen = vga_write_dirty;
 	if (!hd_enabled || source_width != VgaWidth || source_height != VgaHeight) {
 		return;
 	}
@@ -16871,7 +17206,11 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 		};
 		for (size_t i = 0; i < window_rect_count; ++i) {
 			const auto& window = window_rects[i];
-			if (window.lost_frames != 0) {
+			// lost_frames != 0（宽限帧）与 shape_failed（形状核验失败、菜单
+			// 正在收起）的窗口都排除出强制区：收起宽限期内不能再无条件写回
+			// 低清像素。shape_failed 窗口的矩形已被"保高清"掩码覆盖，掩码内
+			// 非强制像素跳过写回、保留第1层高清。
+			if (window.lost_frames != 0 || window.shape_failed) {
 				continue;
 			}
 			if (frame_base_known && window.batch < frame_base_batch) {
@@ -16958,6 +17297,29 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 	const bool have_force = !force_low.empty();
 	const bool have_override = !override_keep.empty();
 	const bool have_color = !force_color.empty();
+	// 第2层诊断（临时插桩，Bug 2 定案后移除）：整屏恢复模式下第1层在菜单区
+	// 画的是高清（LOWRES 看不到问题），写回低清发生在这里。统计每个 16x16
+	// 块被写回的像素数（RESTB），并在原菜单矩形内抽样 src/ref 像素值
+	// （RESTPIX），用来判定"游戏重画的像素与参考图差在哪"。
+	const bool restore_diag =
+	        sea2_scene == Sea2Scene::Port && !scene_in_building;
+	constexpr int RestBlockW = VgaWidth / 16;
+	constexpr int RestBlockH = VgaHeight / 16;
+	std::array<uint16_t, RestBlockW * RestBlockH> rest_back = {};
+	struct RestPixSample {
+		int x;
+		int y;
+		uint32_t src;
+		uint32_t ref;
+	};
+	static constexpr int RestPixCap = 48;
+	std::array<RestPixSample, RestPixCap> rest_pix = {};
+	int rest_pix_count = 0;
+	uint32_t rest_total = 0;
+	uint32_t keep_mask_hit_total = 0;
+	// RESTD 诊断（定案后回收）：本次调用真正写回低清的像素数，
+	// 无条件计数（restore_diag 不含建筑帧，借不到它的计数）。
+	uint32_t rest_wrote_total = 0;
 	for (int y = by0; y < by1; ++y) {
 		const uint32_t* src_row =
 		        source + static_cast<size_t>(y) * source_width;
@@ -17003,6 +17365,13 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 			// 地方。穿透的原底图文字正是在这种"游戏没改写参考像素"的位置
 			// 被保留下来的；菜单还在时不能再靠颜色或参考相等保留高清。
 			if (!forced) {
+				// "保高清"掩码命中（建筑内菜单刚 drop，矩形内是暗色残像素）：
+				// 跳过写回，保留第1层高清底图。放在参考判定之前——残像素正是
+				// "valid 且 ≠ 参考"的情形，只有掩码能拦住它被复刻。
+				if (keep_mask_active_at(x, y)) {
+					++keep_mask_hit_total;
+					continue;
+				}
 				// 参考缺失：这一格不在底图快照覆盖范围内，无从判断游戏有没有
 				// 重画，保留第1层已经画好的高清。
 				if (valid_row[x] == 0) {
@@ -17029,6 +17398,23 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 			// 不能被写追踪的包围盒顺手改回 4 倍原始像素。
 			if (keep_row[x - bx0] != 0) {
 				continue;
+			}
+			if (restore_diag) {
+				// 这一格最终被写回低清（valid 且 src != ref，且不在任何
+				// 保留掩码里）。记块计数；原菜单矩形内再抽样像素值。
+				const int blk = (y / 16) * RestBlockW + x / 16;
+				if (blk >= 0 && blk < RestBlockW * RestBlockH) {
+					++rest_back[blk];
+				}
+				++rest_total;
+				if (rest_pix_count < RestPixCap && x >= 237 && x < 482 &&
+				    y >= 45 && y < 178) {
+					rest_pix[rest_pix_count++] = {
+						x,
+						y,
+						src_row[x] & 0x00ffffffu,
+						ref_row[x] & 0x00ffffffu};
+				}
 			}
 			uint32_t color = src_row[x] & 0x00ffffffu;
 			if (dialog_pixel && same_reference) {
@@ -17121,6 +17507,8 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 					color = paper;
 				}
 			}
+			// RESTD 诊断（定案后回收）：真正写回低清的像素，在此计数。
+			++rest_wrote_total;
 			for (int dy = 0; dy < HdScale; ++dy) {
 				uint32_t* out = dst_rows[dy] +
 				        static_cast<size_t>(x) * HdScale;
@@ -17130,6 +17518,50 @@ void window_restore_pixels(const uint32_t* source, const int source_width,
 				out[3] = color;
 			}
 		}
+	}
+	if (keep_mask_count > 0 || keep_mask_hit_total > 0) {
+		sea2_trace_event("KEEPMASK n=%zu hit=%u", keep_mask_count,
+		                 keep_mask_hit_total);
+	}
+	if (restore_diag) {
+		sea2_trace_event("REST total=%u", rest_total);
+		int rest_blocks_printed = 0;
+		int rest_blocks_total   = 0;
+		for (auto by = 0; by < RestBlockH; ++by) {
+			for (auto bx = 0; bx < RestBlockW; ++bx) {
+				const auto i = by * RestBlockW + bx;
+				if (rest_back[i] == 0) {
+					continue;
+				}
+				++rest_blocks_total;
+				if (rest_blocks_printed >= 64) {
+					continue;
+				}
+				++rest_blocks_printed;
+				sea2_trace_event("RESTB %d,%d n=%u", bx * 16, by * 16,
+				                 static_cast<unsigned>(rest_back[i]));
+			}
+		}
+		if (rest_blocks_total > rest_blocks_printed) {
+			sea2_trace_event("REST blocks_truncated=%d/%d",
+			                 rest_blocks_printed, rest_blocks_total);
+		}
+		for (auto i = 0; i < rest_pix_count; ++i) {
+			const auto& s = rest_pix[i];
+			sea2_trace_event("RESTPIX %d,%d src=%06x ref=%06x", s.x, s.y,
+			                 static_cast<unsigned>(s.src),
+			                 static_cast<unsigned>(s.ref));
+		}
+	}
+	// RESTD 诊断（定案后回收）：建筑内 dirty 帧在恢复扫描后打一行：恢复
+	// 包围盒、登记掩码数、掩码命中、真正写回低清的像素数。解释 KEEPMASK
+	// hit=0 异常，并量化第2层写回对退出转场残留的贡献。注意只在扫描
+	// 实际执行时才会出现这行；!any / 退化盒会先早退。
+	if (building_overlay && frame_writes_seen) {
+		sea2_trace_event(
+		    "RESTD box=%d,%d-%d,%d n=%zu hit=%u wrote=%u",
+		    bx0, by0, bx1, by1, keep_mask_count, keep_mask_hit_total,
+		    rest_wrote_total);
 	}
 }
 
@@ -17927,9 +18359,9 @@ void SEA2_HD_Composite(const uint32_t* source, const int source_width,
 				sea2_trace_event("BANDSUM total=%d seen=%d fail=%d open=%d",
 				                 band_total, band_seen, band_miss,
 				                 open ? 1 : 0);
-				last_total = band_total;
-				last_seen  = band_seen;
-				last_miss  = band_miss;
+				last_total   = band_total;
+				last_seen    = band_seen;
+				last_miss    = band_miss;
 			}
 		}
 		// The screen was replaced when most of the text that was readable a frame
